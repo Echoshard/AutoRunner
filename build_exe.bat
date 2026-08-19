@@ -25,7 +25,7 @@ echo.
 
 :: Step 2: Generate dynamic brand icon file (autorunner.ico) using Pillow in .venv
 echo [2/4] Generating Windows application icon file (autorunner.ico)...
-.venv\Scripts\python.exe -c "from PIL import Image; from autorunner import AutoRunnerApp; app = AutoRunnerApp(); app.idle_image.save('autorunner.ico', format='ICO', sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])"
+.venv\Scripts\python.exe -c "from autorunner import AutoRunnerApp; icon = AutoRunnerApp.create_status_icon(); icon.save('autorunner.ico', format='ICO', sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])"
 if errorlevel 1 goto :icon_fail
 echo SUCCESS: Saved application icon asset as autorunner.ico
 echo.

@@ -10,10 +10,8 @@ try:
 except ImportError:
     print("[AutoRunner] Missing dependencies globally. Installing via pip...")
     try:
-        # Programmatically run pip to install required libraries globally
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pynput", "pystray", "Pillow"])
         print("[AutoRunner] Dependencies installed successfully! Booting application...")
-        # Re-import after successful installation
         from PIL import Image, ImageDraw
         import pystray
         from pynput import keyboard
@@ -29,6 +27,7 @@ import argparse
 import logging
 import threading
 import tkinter as tk
+from tkinter import ttk
 
 # Define paths and log settings
 LOG_FILE = "autorunner.log"
@@ -42,41 +41,69 @@ logging.basicConfig(
 )
 
 # Startup Behavior Configuration
-# Set to True to open the Settings Panel immediately on launch.
-# Set to False to boot silently in the system tray.
 SHOW_GUI_ON_STARTUP = True
 
+# Common key preset mappings: Display Name -> Key value / object
+KEY_PRESETS = {
+    "W (Standard Forward)": "w",
+    "Up Arrow": keyboard.Key.up,
+    "Down Arrow": keyboard.Key.down,
+    "Left Arrow": keyboard.Key.left,
+    "Right Arrow": keyboard.Key.right,
+    "Shift (Sprint)": keyboard.Key.shift,
+    "Space (Jump/Action)": keyboard.Key.space,
+    "E (Interact)": "e",
+    "Q (Special)": "q",
+    "R (Reload)": "r",
+    "F (Action)": "f",
+    "Z (Crawl/Prone)": "z",
+    "C (Crouch)": "c",
+}
+
 class AutoRunnerApp:
-    def __init__(self, default_timeout=300.0, default_presses=3):
-        self.lock = threading.Lock()
+    def __init__(self, default_timeout=300.0, default_presses=3, default_key='w'):
+        self.lock = threading.RLock()
+        self.key_io_lock = threading.RLock()
         self.running = True
         
         # State variables
         self.autorun_active = False
-        self.w_press_timestamps = []
+        self.key_press_timestamps = []
+        self.physically_down_keys = set()
+        self.last_activation_time = 0.0
         self.stop_timer = None
         self.stop_timer_end_time = 0.0
         
+        # Event for persistent key-holding worker thread
+        self.hold_worker_event = threading.Event()
+        
         # Adjustable Configurations (synced with GUI)
         self.autorun_timeout = default_timeout
-        self.w_presses_required = default_presses
+        self.presses_required = default_presses
+        self.autorun_key = default_key
+        self.is_recording_key = False
         
         # IO Controllers
         self.keyboard_controller = keyboard.Controller()
         self.listener = None
         self.icon = None
         
-        # Generate custom PIL images for system tray
-        logging.info("Generating system tray icons...")
-        self.idle_image = self.create_status_icon(active=False)
-        self.active_image = self.create_status_icon(active=True)
+        # Static brand icon for system tray
+        logging.info("Generating system tray icon...")
+        self.app_icon_image = self.create_status_icon(active=False)
         
         # Tkinter UI Main Window Setup
         self.root = tk.Tk()
         self.root.title("AutoRunner Panel")
-        self.root.geometry("380x520")
+        self.root.geometry("400x620")
         self.root.resizable(False, False)
-        self.root.configure(bg="#121212")  # Deep black/charcoal
+        self.root.configure(bg="#121212")
+        
+        # Pre-allocated HUD Overlay Toast
+        self.toast_window = None
+        self.toast_label = None
+        self.toast_border = None
+        self.toast_hide_timer_id = None
         
         # Intercept window close button (X) to hide to tray instead of exiting
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
@@ -84,81 +111,222 @@ class AutoRunnerApp:
         # GUI variables
         self.status_var = tk.StringVar(value="IDLE")
         self.timer_var = tk.StringVar(value="Not running")
-        self.presses_var = tk.IntVar(value=self.w_presses_required)
+        self.presses_var = tk.IntVar(value=self.presses_required)
         self.timeout_var = tk.IntVar(value=int(self.autorun_timeout))
-        self.show_overlay_var = tk.BooleanVar(value=True)  # Overlay toggle (on by default)
+        self.show_overlay_var = tk.BooleanVar(value=True)
+        self.current_key_display_var = tk.StringVar(value=self.get_key_display_name())
+        self.preset_var = tk.StringVar(value="Select preset...")
         
-        # Build layout
+        # Build layout & create pre-allocated toast
         self.build_gui()
+        self.init_overlay_toast()
         
-        # Control window startup visibility based on SHOW_GUI_ON_STARTUP boolean config
+        # Control window startup visibility
         if not SHOW_GUI_ON_STARTUP:
             self.root.withdraw()
             logging.info("Starting minimized to system tray (hidden panel).")
         else:
             logging.info("Starting with Settings Panel visible.")
         
+        # Start the persistent background key hold worker thread (sleeps until activated)
+        self.hold_thread = threading.Thread(target=self._persistent_key_hold_worker, name="KeyHoldWorker", daemon=True)
+        self.hold_thread.start()
+        logging.info("Persistent KeyHoldWorker thread initialized.")
+        
         # Start periodic GUI updater loop
         self.update_gui_loop()
 
-    def create_status_icon(self, active=False):
+    def get_canonical_key(self, key):
+        """Converts any pynput Key or string into a standardized, comparable object."""
+        if key is None:
+            return None
+        if isinstance(key, str):
+            return key.lower()
+        if hasattr(key, 'char') and key.char is not None:
+            return key.char.lower()
+        if hasattr(key, 'name') and key.name is not None:
+            name = key.name.lower()
+            if name in ('shift_l', 'shift_r'):
+                return 'shift'
+            if name in ('ctrl_l', 'ctrl_r'):
+                return 'ctrl'
+            if name in ('alt_l', 'alt_r'):
+                return 'alt'
+            return name
+        return key
+
+    def get_key_display_name(self, k=None):
+        """Returns a user-friendly string representation of any key."""
+        if k is None:
+            k = self.autorun_key
+        if isinstance(k, keyboard.Key):
+            name_map = {
+                keyboard.Key.up: "UP ARROW",
+                keyboard.Key.down: "DOWN ARROW",
+                keyboard.Key.left: "LEFT ARROW",
+                keyboard.Key.right: "RIGHT ARROW",
+                keyboard.Key.space: "SPACE",
+                keyboard.Key.shift: "SHIFT",
+                keyboard.Key.shift_l: "SHIFT",
+                keyboard.Key.shift_r: "SHIFT",
+                keyboard.Key.ctrl: "CTRL",
+                keyboard.Key.ctrl_l: "CTRL",
+                keyboard.Key.ctrl_r: "CTRL",
+                keyboard.Key.alt: "ALT",
+                keyboard.Key.tab: "TAB",
+                keyboard.Key.caps_lock: "CAPS LOCK",
+                keyboard.Key.enter: "ENTER",
+                keyboard.Key.backspace: "BACKSPACE",
+                keyboard.Key.esc: "ESC",
+            }
+            return name_map.get(k, k.name.upper().replace('_', ' '))
+        if isinstance(k, str):
+            str_map = {
+                "up": "UP ARROW",
+                "down": "DOWN ARROW",
+                "left": "LEFT ARROW",
+                "right": "RIGHT ARROW",
+                "space": "SPACE",
+                "shift": "SHIFT",
+                "ctrl": "CTRL",
+                "alt": "ALT",
+                "tab": "TAB",
+                "esc": "ESC",
+            }
+            return str_map.get(k.lower(), k.upper())
+        if hasattr(k, 'char') and k.char:
+            return k.char.upper()
+        if hasattr(k, 'name') and k.name:
+            return k.name.upper().replace('_', ' ')
+        return str(k).upper()
+
+    def matches_key(self, pressed, target):
+        """Checks if a pressed pynput key event matches a target key (char or Key object)."""
+        c_pressed = self.get_canonical_key(pressed)
+        c_target = self.get_canonical_key(target)
+        if c_pressed is None or c_target is None:
+            return False
+        return c_pressed == c_target
+
+    @staticmethod
+    def create_status_icon(active=False):
         """Generates a high-quality 64x64 RGBA status icon dynamically using Pillow."""
         width, height = 64, 64
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
         
         if active:
-            # Active glowing green
             draw.ellipse([2, 2, 62, 62], fill=(46, 204, 113, 30), outline=(46, 204, 113, 100), width=1)
             draw.ellipse([6, 6, 58, 58], fill=(39, 174, 96, 255), outline=(46, 204, 113, 255), width=3)
-            color_w = (255, 255, 255, 255)
+            color_symbol = (255, 255, 255, 255)
             draw.ellipse([46, 44, 52, 50], fill=(255, 255, 255, 255), outline=(46, 204, 113, 255), width=1)
         else:
-            # Idle slate gray
             draw.ellipse([2, 2, 62, 62], fill=(52, 73, 94, 20), outline=(52, 73, 94, 80), width=1)
             draw.ellipse([6, 6, 58, 58], fill=(44, 62, 80, 255), outline=(127, 140, 141, 255), width=3)
-            color_w = (189, 195, 199, 255)
+            color_symbol = (189, 195, 199, 255)
             draw.ellipse([46, 44, 52, 50], fill=(127, 140, 141, 255), outline=(127, 140, 141, 255), width=1)
             
-        # Stylized modern W
-        draw.line([(18, 22), (25, 42), (32, 28), (39, 42), (46, 22)], fill=color_w, width=4, joint="round")
+        draw.line([(18, 22), (25, 42), (32, 28), (39, 42), (46, 22)], fill=color_symbol, width=4, joint="round")
         return image
 
+    def init_overlay_toast(self):
+        """Initializes a single, pre-allocated HUD toast window on the Tkinter main thread."""
+        try:
+            self.toast_window = tk.Toplevel(self.root)
+            self.toast_window.overrideredirect(True)
+            self.toast_window.attributes("-topmost", True)
+            self.toast_window.attributes("-alpha", 0.88)
+            self.toast_window.configure(bg="#121212")
+            
+            screen_width = self.root.winfo_screenwidth()
+            screen_height = self.root.winfo_screenheight()
+            width = 270
+            height = 46
+            x = screen_width - width - 30
+            y = screen_height - height - 80
+            self.toast_window.geometry(f"{width}x{height}+{x}+{y}")
+            
+            self.toast_border = tk.Frame(self.toast_window, bg="#2ecc71", bd=2)
+            self.toast_border.pack(fill="both", expand=True)
+            
+            content_frame = tk.Frame(self.toast_border, bg="#121212")
+            content_frame.pack(fill="both", expand=True, padx=2, pady=2)
+            
+            self.toast_label = tk.Label(
+                content_frame, text="", font=("Segoe UI", 10, "bold"),
+                fg="#ffffff", bg="#121212"
+            )
+            self.toast_label.pack(fill="both", expand=True)
+            
+            # Start hidden
+            self.toast_window.withdraw()
+        except Exception as e:
+            logging.error(f"Failed to initialize overlay toast: {e}")
+
+    def show_overlay_toast(self, text, color):
+        """Schedules showing the pre-allocated toast safely on the Tkinter main thread."""
+        if not self.show_overlay_var.get():
+            return
+        self.root.after(0, lambda: self._update_toast_ui(text, color))
+
+    def _update_toast_ui(self, text, color):
+        """Updates and displays the pre-allocated toast window."""
+        try:
+            if self.toast_hide_timer_id is not None:
+                self.root.after_cancel(self.toast_hide_timer_id)
+                self.toast_hide_timer_id = None
+                
+            if self.toast_window and self.toast_window.winfo_exists():
+                self.toast_border.config(bg=color)
+                self.toast_label.config(text=text)
+                self.toast_window.deiconify()
+                self.toast_window.lift()
+                self.toast_hide_timer_id = self.root.after(1500, self._hide_toast)
+        except Exception as e:
+            logging.error(f"Error updating overlay toast: {e}")
+
+    def _hide_toast(self):
+        """Hides the toast window safely."""
+        try:
+            self.toast_hide_timer_id = None
+            if self.toast_window and self.toast_window.winfo_exists():
+                self.toast_window.withdraw()
+        except Exception as e:
+            logging.error(f"Error hiding toast window: {e}")
+
     def build_gui(self):
-        """Constructs a premium, modern dark-themed GUI layout using basic Tkinter elements."""
-        
+        """Constructs a premium, modern dark-themed GUI layout."""
         # 1. Main Header
-        header_frame = tk.Frame(self.root, bg="#121212", pady=12)
+        header_frame = tk.Frame(self.root, bg="#121212", pady=10)
         header_frame.pack(fill="x")
         
         title_label = tk.Label(
-            header_frame, text="AUTORUNNER", font=("Segoe UI", 18, "bold"),
+            header_frame, text="AUTORUNNER", font=("Segoe UI", 17, "bold"),
             fg="#ffffff", bg="#121212"
         )
         title_label.pack()
         
         subtitle_label = tk.Label(
-            header_frame, text="Global Autorun Settings & Monitor", font=("Segoe UI", 9),
+            header_frame, text="Global Autorun & Key Simulation Panel", font=("Segoe UI", 8),
             fg="#7f8c8d", bg="#121212"
         )
         subtitle_label.pack()
         
-        # Divider line
         divider = tk.Frame(self.root, height=1, bg="#2c3e50")
         divider.pack(fill="x", padx=20)
         
         # 2. Monitor Panel (Status, Countdown)
         monitor_frame = tk.Frame(self.root, bg="#1e1e1e", bd=1, relief="solid", highlightbackground="#2c3e50")
-        monitor_frame.pack(fill="x", padx=20, pady=12)
+        monitor_frame.pack(fill="x", padx=20, pady=10)
         
         status_label_title = tk.Label(
             monitor_frame, text="SYSTEM STATUS", font=("Segoe UI", 8, "bold"),
             fg="#95a5a6", bg="#1e1e1e"
         )
-        status_label_title.pack(anchor="w", padx=15, pady=(8, 2))
+        status_label_title.pack(anchor="w", padx=15, pady=(6, 2))
         
         self.status_disp = tk.Label(
-            monitor_frame, textvariable=self.status_var, font=("Segoe UI", 24, "bold"),
+            monitor_frame, textvariable=self.status_var, font=("Segoe UI", 22, "bold"),
             fg="#95a5a6", bg="#1e1e1e"
         )
         self.status_disp.pack(anchor="w", padx=15)
@@ -167,24 +335,59 @@ class AutoRunnerApp:
             monitor_frame, text="AUTO-STOP COUNTDOWN", font=("Segoe UI", 8, "bold"),
             fg="#95a5a6", bg="#1e1e1e"
         )
-        timer_label_title.pack(anchor="w", padx=15, pady=(8, 2))
+        timer_label_title.pack(anchor="w", padx=15, pady=(6, 2))
         
         self.timer_disp = tk.Label(
-            monitor_frame, textvariable=self.timer_var, font=("Segoe UI", 12, "bold"),
+            monitor_frame, textvariable=self.timer_var, font=("Segoe UI", 11, "bold"),
             fg="#ecf0f1", bg="#1e1e1e"
         )
-        self.timer_disp.pack(anchor="w", padx=15, pady=(0, 12))
+        self.timer_disp.pack(anchor="w", padx=15, pady=(0, 10))
 
         # 3. Settings Control Panel
         controls_frame = tk.Frame(self.root, bg="#121212")
         controls_frame.pack(fill="both", expand=True, padx=20)
         
-        # Slide 1: Presses Count (2-5)
-        lbl_presses_title = tk.Label(
-            controls_frame, text="W Presses Required to Activate (2 - 5):", 
+        # Section: Key Picker
+        lbl_key_title = tk.Label(
+            controls_frame, text="Autorun Key to Hold / Trigger:", 
             font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
         )
-        lbl_presses_title.pack(anchor="w", pady=(5, 2))
+        lbl_key_title.pack(anchor="w", pady=(4, 2))
+        
+        key_box_frame = tk.Frame(controls_frame, bg="#1e1e1e", bd=1, relief="solid", highlightbackground="#34495e")
+        key_box_frame.pack(fill="x", pady=(0, 8), ipady=4)
+        
+        # Current Key Badge
+        self.key_badge = tk.Label(
+            key_box_frame, textvariable=self.current_key_display_var,
+            font=("Segoe UI", 12, "bold"), fg="#3498db", bg="#2c3e50",
+            padx=12, pady=4, relief="ridge", bd=1
+        )
+        self.key_badge.pack(side="left", padx=10, pady=4)
+        
+        # Pick Key Button
+        self.btn_pick_key = tk.Button(
+            key_box_frame, text="⌨️ Pick Any Key", font=("Segoe UI", 8, "bold"),
+            bg="#2c3e50", fg="#ffffff", activebackground="#34495e", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=10, pady=5, cursor="hand2", command=self.start_key_recording
+        )
+        self.btn_pick_key.pack(side="left", padx=4, pady=4)
+        
+        # Preset Dropdown menu
+        preset_names = list(KEY_PRESETS.keys())
+        self.combo_presets = ttk.Combobox(
+            key_box_frame, textvariable=self.preset_var, values=preset_names,
+            state="readonly", width=16, font=("Segoe UI", 8)
+        )
+        self.combo_presets.pack(side="right", padx=10, pady=4)
+        self.combo_presets.bind("<<ComboboxSelected>>", self.on_preset_selected)
+        
+        # Slide 1: Presses Count (2-5)
+        self.lbl_presses_title = tk.Label(
+            controls_frame, text=f"{self.get_key_display_name()} Presses Required to Activate (2 - 5):", 
+            font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
+        )
+        self.lbl_presses_title.pack(anchor="w", pady=(4, 2))
         
         self.scale_presses = tk.Scale(
             controls_frame, from_=2, to=5, orient="horizontal", 
@@ -199,7 +402,7 @@ class AutoRunnerApp:
             controls_frame, text="Auto-Stop Timeout Duration (Seconds):", 
             font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
         )
-        lbl_timeout_title.pack(anchor="w", pady=(10, 2))
+        lbl_timeout_title.pack(anchor="w", pady=(8, 2))
         
         self.scale_timeout = tk.Scale(
             controls_frame, from_=10, to=600, orient="horizontal", resolution=10,
@@ -212,16 +415,16 @@ class AutoRunnerApp:
         # Overlay Toggle Checkbox
         self.chk_overlay = tk.Checkbutton(
             controls_frame, text="Enable Screen Overlay Toast (Shows over Games/Apps)", 
-            variable=self.show_overlay_var, font=("Segoe UI", 9),
+            variable=self.show_overlay_var, font=("Segoe UI", 8),
             bg="#121212", fg="#ffffff", selectcolor="#1e1e1e",
             activebackground="#121212", activeforeground="#ffffff",
             highlightthickness=0, bd=0
         )
-        self.chk_overlay.pack(anchor="w", pady=(12, 5))
+        self.chk_overlay.pack(anchor="w", pady=(8, 2))
         
         # 4. Action Buttons Footer
         footer_frame = tk.Frame(self.root, bg="#121212")
-        footer_frame.pack(fill="x", side="bottom", padx=20, pady=12)
+        footer_frame.pack(fill="x", side="bottom", padx=20, pady=10)
         
         btn_hide = tk.Button(
             footer_frame, text="Minimize to Tray", font=("Segoe UI", 9, "bold"),
@@ -237,62 +440,54 @@ class AutoRunnerApp:
         )
         btn_quit.pack(side="right", fill="x", expand=True, padx=(5, 0))
 
+    def start_key_recording(self):
+        """Puts the app into key listening mode to capture the next physical keypress."""
+        with self.lock:
+            self.is_recording_key = True
+        self.btn_pick_key.config(text="🔴 Press Any Key...", bg="#e67e22", fg="#ffffff")
+        self.key_badge.config(text="...", fg="#f39c12", bg="#2c3e50")
+        logging.info("Listening for next keypress to bind as autorun key...")
+
+    def set_autorun_key(self, new_key):
+        """Thread-safely sets the active autorun key and updates all UI elements."""
+        with self.lock:
+            if self.autorun_active:
+                self.stop_autorun(reason="Key changed while active")
+            self.autorun_key = new_key
+            self.is_recording_key = False
+            self.key_press_timestamps.clear()
+            key_name = self.get_key_display_name(new_key)
+            logging.info(f"Autorun key set to: {key_name} ({repr(new_key)})")
+            
+        self.root.after(0, self.update_key_ui)
+
+    def update_key_ui(self):
+        """Updates GUI labels to reflect the current autorun key."""
+        key_name = self.get_key_display_name()
+        self.current_key_display_var.set(key_name)
+        self.key_badge.config(text=key_name, fg="#3498db", bg="#2c3e50")
+        self.btn_pick_key.config(text="⌨️ Pick Any Key", bg="#2c3e50", fg="#ffffff")
+        self.lbl_presses_title.config(text=f"{key_name} Presses Required to Activate (2 - 5):")
+
+    def on_preset_selected(self, event=None):
+        """Callback when user picks a preset from the combobox."""
+        selected_name = self.preset_var.get()
+        if selected_name in KEY_PRESETS:
+            key_val = KEY_PRESETS[selected_name]
+            self.set_autorun_key(key_val)
+
     def on_presses_changed(self, val):
         """Callback when trigger presses slider is dragged."""
         with self.lock:
-            self.w_presses_required = int(val)
-            self.w_press_timestamps.clear()  # Clear queue to prevent stale timings from old slider settings
-            logging.info(f"Configuration changed: Presses to activate set to {self.w_presses_required}")
+            self.presses_required = int(val)
+            self.key_press_timestamps.clear()
+            logging.info(f"Configuration changed: Presses to activate set to {self.presses_required}")
 
     def on_timeout_changed(self, val):
         """Callback when timeout slider is dragged."""
         with self.lock:
             self.autorun_timeout = float(val)
             logging.info(f"Configuration changed: Auto-stop timeout set to {self.autorun_timeout} seconds")
-
-    def show_overlay_toast(self, text, color):
-        """Thread-safely schedules a high-priority overlay toast on the Tkinter main thread."""
-        if not self.show_overlay_var.get():
-            return
-        self.root.after(0, lambda: self._create_overlay_toast(text, color))
-
-    def _create_overlay_toast(self, text, color):
-        """Spawns a highly styled, frameless, semi-transparent, always-on-top HUD overlay toast."""
-        try:
-            toast = tk.Toplevel(self.root)
-            toast.overrideredirect(True)  # Frameless window
-            toast.attributes("-topmost", True)  # Always on top
-            toast.attributes("-alpha", 0.85)  # Glass-like transparency
-            toast.configure(bg="#121212")
-            
-            # Position calculations: bottom-right of the primary display (hovering above taskbar)
-            screen_width = self.root.winfo_screenwidth()
-            screen_height = self.root.winfo_screenheight()
-            width = 240
-            height = 46
-            x = screen_width - width - 30
-            y = screen_height - height - 80  # Keeps it floating above the taskbar
-            toast.geometry(f"{width}x{height}+{x}+{y}")
-            
-            # Glowing border container frame
-            border_frame = tk.Frame(toast, bg=color, bd=2)
-            border_frame.pack(fill="both", expand=True)
-            
-            # Inner container frame
-            content_frame = tk.Frame(border_frame, bg="#121212")
-            content_frame.pack(fill="both", expand=True, padx=2, pady=2)
-            
-            # Alert Text Label
-            label = tk.Label(
-                content_frame, text=text, font=("Segoe UI", 11, "bold"),
-                fg="#ffffff", bg="#121212"
-            )
-            label.pack(fill="both", expand=True)
-            
-            # Automatically destroy toast after 1.5 seconds (1500 ms)
-            toast.after(1500, toast.destroy)
-        except Exception as e:
-            logging.error(f"Failed to render overlay toast notification: {e}")
 
     def hide_window(self):
         """Withdraws (hides) the window to run silently in the system tray."""
@@ -310,20 +505,29 @@ class AutoRunnerApp:
         self.root.focus_force()
 
     def quit_application(self, icon=None, item=None):
-        """Terminates the keyhook, system tray loop, and Tkinter main loop for a clean exit."""
+        """Terminates listener, background worker, system tray, and Tkinter for a clean exit."""
         logging.info("Terminating application...")
         self.running = False
         
-        # Stop autorun first (releases key)
+        # Stop autorun (releases key)
         self.stop_autorun(reason="Application shutdown")
+        
+        # Wake up hold worker to let it terminate cleanly
+        self.hold_worker_event.set()
         
         # Stop keyboard hook listener
         if self.listener:
-            self.listener.stop()
+            try:
+                self.listener.stop()
+            except Exception as e:
+                logging.error(f"Error stopping listener: {e}")
             
-        # Stop system tray icon
+        # Stop system tray icon safely
         if self.icon:
-            self.icon.stop()
+            try:
+                self.icon.stop()
+            except Exception as e:
+                logging.error(f"Error stopping system tray icon: {e}")
             
         # Destroy Tkinter root window
         self.root.after(0, self.root.destroy)
@@ -336,33 +540,32 @@ class AutoRunnerApp:
         with self.lock:
             is_active = self.autorun_active
             end_time = self.stop_timer_end_time
+            current_key_name = self.get_key_display_name()
             
-        # Update labels and colors safely on main GUI thread
         if is_active:
             self.status_var.set("ACTIVE")
-            self.status_disp.config(fg="#2ecc71")  # Emerald green
-            
-            # Calculate remaining time
+            self.status_disp.config(fg="#2ecc71")
             remaining = max(0.0, end_time - time.time())
-            self.timer_var.set(f"{remaining:.1f} seconds remaining")
+            self.timer_var.set(f"{remaining:.1f}s remaining [{current_key_name}]")
             self.timer_disp.config(fg="#2ecc71")
         else:
             self.status_var.set("IDLE")
-            self.status_disp.config(fg="#95a5a6")  # Slate gray
-            self.timer_var.set("Standby (Press W to trigger)")
+            self.status_disp.config(fg="#95a5a6")
+            self.timer_var.set(f"Standby (Tap {current_key_name} {self.presses_required}x to trigger)")
             self.timer_disp.config(fg="#7f8c8d")
             
-        # Re-schedule update in 100ms
         self.root.after(100, self.update_gui_loop)
 
     def start_autorun(self):
-        """Activates autorun: holds down 'W' and starts the auto-stop timer."""
+        """Activates autorun: wakes up the persistent key hold worker and starts the auto-stop timer."""
         with self.lock:
             if self.autorun_active:
                 return
             
-            logging.info("=== ACTIVATING AUTORUN ===")
+            key_name = self.get_key_display_name()
+            logging.info(f"=== ACTIVATING AUTORUN (Holding '{key_name}') ===")
             self.autorun_active = True
+            self.last_activation_time = time.time()
             self.stop_timer_end_time = time.time() + self.autorun_timeout
             
             # Start timer for auto-stop
@@ -374,42 +577,57 @@ class AutoRunnerApp:
             logging.info(f"Auto-stop timer scheduled for {self.autorun_timeout} seconds.")
             
             # Trigger custom floating overlay toast
-            self.show_overlay_toast("🏃‍♂️ AutoRun: ACTIVE", "#2ecc71")
+            self.show_overlay_toast(f"🏃‍♂️ AutoRun ({key_name}): ACTIVE", "#2ecc71")
             
-            # Update tray icon
-            if self.icon:
-                self.icon.icon = self.active_image
-                self.icon.title = f"AutoRunner: ACTIVE (stops in {int(self.autorun_timeout)}s)"
-            
-            # Spawn a background thread to repeatedly send keydown signals
-            threading.Thread(target=self._keep_pressing_w, name="KeyRepeatThread", daemon=True).start()
+            # Wake up persistent key-hold worker thread
+            self.hold_worker_event.set()
 
-    def _keep_pressing_w(self):
-        """Repeatedly sends the W keydown message to simulate a physical key hold for all Windows apps."""
-        logging.info("KeyRepeatThread started.")
-        while True:
+    def _persistent_key_hold_worker(self):
+        """
+        Persistent background thread that simulates continuous physical key holds.
+        Sleeps completely when idle with zero overhead or key spam.
+        """
+        logging.info("Persistent KeyHoldWorker thread started.")
+        while self.running:
+            # Sleep unconditionally until awakened by start_autorun()
+            self.hold_worker_event.wait()
+            if not self.running:
+                break
+            
+            # While autorun is active, pulse the key down at 50ms intervals
+            while self.running:
+                with self.lock:
+                    if not self.autorun_active:
+                        break
+                    active_key = self.autorun_key
+                    
+                try:
+                    with self.key_io_lock:
+                        self.keyboard_controller.press(active_key)
+                except Exception as e:
+                    logging.error(f"Error in KeyHoldWorker pressing key: {e}")
+                time.sleep(0.05)
+                
+            # When autorun is deactivated, ensure key is physically released ONCE
             with self.lock:
-                if not self.autorun_active:
-                    break
+                release_key = self.autorun_key
             try:
-                self.keyboard_controller.press('w')
+                with self.key_io_lock:
+                    self.keyboard_controller.release(release_key)
+                logging.info(f"KeyHoldWorker released key '{self.get_key_display_name(release_key)}'.")
             except Exception as e:
-                logging.error(f"Error in KeyRepeatThread: {e}")
-            time.sleep(0.05)  # Repeat every 50ms (simulates standard repeat rate)
-        
-        # When loop terminates, guarantee key release
-        try:
-            self.keyboard_controller.release('w')
-            logging.info("KeyRepeatThread ended. Key released.")
-        except Exception as e:
-            logging.error(f"Failed to release W key in KeyRepeatThread: {e}")
+                logging.error(f"Failed to release key in KeyHoldWorker: {e}")
+                
+            # Reset event and wait until NEXT activation
+            self.hold_worker_event.clear()
 
     def stop_autorun(self, reason="User manual cancel"):
-        """Deactivates autorun: releases 'W' and cancels the timer."""
+        """Deactivates autorun and cancels the auto-stop timer."""
         with self.lock:
             if not self.autorun_active:
                 return
             
+            key_name = self.get_key_display_name()
             logging.info(f"=== STOPPING AUTORUN ({reason}) ===")
             self.autorun_active = False
             self.stop_timer_end_time = 0.0
@@ -421,19 +639,7 @@ class AutoRunnerApp:
                 logging.info("Auto-stop timer cancelled.")
                 
             # Trigger custom floating overlay toast
-            self.show_overlay_toast("🛑 AutoRun: STOPPED", "#e74c3c")
-            
-            # Update tray icon
-            if self.icon:
-                self.icon.icon = self.idle_image
-                self.icon.title = "AutoRunner: Idle"
-                
-            # Release 'W' key instantly
-            try:
-                self.keyboard_controller.release('w')
-                logging.info("Simulated releasing 'W' key.")
-            except Exception as e:
-                logging.error(f"Failed to release 'W' key: {e}")
+            self.show_overlay_toast(f"🛑 AutoRun ({key_name}): STOPPED", "#e74c3c")
 
     def _on_timeout_stop(self):
         """Called by the timer thread when the autorun timeout is reached."""
@@ -443,57 +649,106 @@ class AutoRunnerApp:
     def win32_event_filter(self, msg, data):
         """
         Intercepts low-level keyboard messages on Windows.
-        Returns False for injected events so our hook listener ignores them,
-        preventing simulated keypresses from stopping autorun or double-triggering.
+        Returns False for injected events so our hook listener ignores them.
         """
         try:
             flags = getattr(data, 'flags', 0)
             if flags & 0x10:
-                # Simulated keypress (injected flag set) - tell pynput's listener to ignore it
                 return False
-        except Exception as e:
-            logging.error(f"Error reading win32 event filter: {e}")
+        except Exception:
+            return True
         return True
 
     def on_press(self, key):
         """Handles physical keyboard press events."""
-        # Key comparison
-        key_char = None
-        if hasattr(key, 'char') and key.char is not None:
-            key_char = key.char.lower()
+        c_key = self.get_canonical_key(key)
+        if c_key is None:
+            return
+
+        with self.lock:
+            is_repeat = c_key in self.physically_down_keys
+            self.physically_down_keys.add(c_key)
             
-        # 1. Check if we need to STOP active autorun
-        if self.autorun_active:
-            if key_char in ['a', 's', 'd', 'w']:
-                logging.info(f"Physical key press detected: '{key_char}' while ACTIVE.")
-                threading.Thread(target=self.stop_autorun, args=(f"Physical press '{key_char}'",), daemon=True).start()
+            # 1. Key Recording Mode
+            if self.is_recording_key:
+                if not is_repeat:
+                    if key == keyboard.Key.esc:
+                        logging.info("Key recording cancelled by Escape.")
+                        self.is_recording_key = False
+                        self.root.after(0, self.update_key_ui)
+                    else:
+                        if hasattr(key, 'char') and key.char is not None:
+                            new_key = key.char.lower()
+                        else:
+                            new_key = key
+                        if self.autorun_active:
+                            self.stop_autorun(reason="Key changed while active")
+                        self.autorun_key = new_key
+                        self.is_recording_key = False
+                        self.key_press_timestamps.clear()
+                        key_name = self.get_key_display_name(new_key)
+                        logging.info(f"Autorun key set to: {key_name} ({repr(new_key)})")
+                        self.root.after(0, self.update_key_ui)
                 return
 
-        # 2. Check if we need to ACTIVATE autorun
-        if key_char == 'w':
-            now = time.time()
-            with self.lock:
-                self.w_press_timestamps.append(now)
-                # Keep only the last N timestamps where N is dynamic presses count
-                required = self.w_presses_required
-                if len(self.w_press_timestamps) > required:
-                    self.w_press_timestamps.pop(0)
+            # 2. Check if we need to STOP active autorun
+            if self.autorun_active:
+                # Grace period: ignore the activation key for 350ms after activation
+                time_since_activation = time.time() - self.last_activation_time
+                if self.matches_key(key, self.autorun_key) and time_since_activation < 0.35:
+                    return
+
+                # Interruption keys: configured key itself, WASD, arrow keys, space, esc
+                is_cancel_key = (
+                    self.matches_key(key, self.autorun_key) or
+                    self.matches_key(key, 'w') or
+                    self.matches_key(key, 'a') or
+                    self.matches_key(key, 's') or
+                    self.matches_key(key, 'd') or
+                    self.matches_key(key, keyboard.Key.up) or
+                    self.matches_key(key, keyboard.Key.down) or
+                    self.matches_key(key, keyboard.Key.left) or
+                    self.matches_key(key, keyboard.Key.right) or
+                    self.matches_key(key, keyboard.Key.space) or
+                    self.matches_key(key, keyboard.Key.esc)
+                )
+                if is_cancel_key:
+                    key_name = self.get_key_display_name(key)
+                    logging.info(f"Physical cancel key press detected: '{key_name}' while ACTIVE.")
+                    self.stop_autorun(reason=f"Physical press '{key_name}'")
+                    return
+
+            # 3. Check if we need to ACTIVATE autorun
+            if not is_repeat and self.matches_key(key, self.autorun_key):
+                now = time.time()
+                self.key_press_timestamps.append(now)
+                required = self.presses_required
+                if len(self.key_press_timestamps) > required:
+                    self.key_press_timestamps.pop(0)
                 
-                # Check if we have dynamic trigger count and within time limit
-                if len(self.w_press_timestamps) == required:
-                    elapsed = self.w_press_timestamps[-1] - self.w_press_timestamps[0]
-                    # Allowed interval escalates slightly with more presses (0.50s per press interval)
+                if len(self.key_press_timestamps) == required:
+                    elapsed = self.key_press_timestamps[-1] - self.key_press_timestamps[0]
                     allowed_time = (required - 1) * 0.50
                     if elapsed <= allowed_time:
-                        logging.info(f"{required}-press 'W' detected! (Elapsed: {elapsed:.2f}s)")
-                        self.w_press_timestamps.clear()  # Clear to avoid double trigger
-                        threading.Thread(target=self.start_autorun, daemon=True).start()
+                        key_name = self.get_key_display_name()
+                        logging.info(f"{required}-tap '{key_name}' detected! (Elapsed: {elapsed:.2f}s)")
+                        self.key_press_timestamps.clear()
+                        self.start_autorun()
+
+    def on_release(self, key):
+        """Handles physical keyboard release events to track physical key states."""
+        c_key = self.get_canonical_key(key)
+        if c_key is None:
+            return
+        with self.lock:
+            self.physically_down_keys.discard(c_key)
 
     def run(self):
         """Starts the keyhook listener, launches the system tray in a background thread, and runs Tkinter."""
         logging.info("Starting AutoRunner Listener...")
         self.listener = keyboard.Listener(
             on_press=self.on_press,
+            on_release=self.on_release,
             win32_event_filter=self.win32_event_filter
         )
         self.listener.daemon = True
@@ -509,7 +764,7 @@ class AutoRunnerApp:
 
         self.icon = pystray.Icon(
             "autorunner",
-            icon=self.idle_image,
+            icon=self.app_icon_image,
             title="AutoRunner",
             menu=menu
         )
@@ -525,7 +780,7 @@ class AutoRunnerApp:
         logging.info("Tkinter GUI event loop ended. Exiting.")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AutoRunner with Settings & HUD Toast Overlay")
+    parser = argparse.ArgumentParser(description="AutoRunner with Settings, HUD Toast Overlay & Custom Key Selection")
     parser.add_argument(
         "--timeout", 
         type=float, 
@@ -536,10 +791,16 @@ if __name__ == "__main__":
         "--presses", 
         type=int, 
         default=3, 
-        help="Required physical 'w' presses to activate (default: 3)"
+        help="Required physical key presses to activate (default: 3)"
+    )
+    parser.add_argument(
+        "--key",
+        type=str,
+        default="w",
+        help="Default key to simulate and trigger autorun (default: 'w')"
     )
     args = parser.parse_args()
 
-    logging.info(f"Initializing AutoRunner GUI with default timeout of {args.timeout}s and trigger count of {args.presses}.")
-    app = AutoRunnerApp(default_timeout=args.timeout, default_presses=args.presses)
+    logging.info(f"Initializing AutoRunner GUI with default timeout of {args.timeout}s, trigger count of {args.presses}, and key '{args.key}'.")
+    app = AutoRunnerApp(default_timeout=args.timeout, default_presses=args.presses, default_key=args.key)
     app.run()
