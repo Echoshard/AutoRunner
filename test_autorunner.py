@@ -1,106 +1,269 @@
-import time
-import threading
+"""Headless regression tests: no real input or desktop windows."""
 import logging
-from autorunner import AutoRunnerApp
-from pynput import keyboard
+import queue
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from autorunner import AutoRunnerApp, keyboard, mouse
 
-logging.basicConfig(level=logging.INFO)
 
-class MockKey:
-    def __init__(self, char=None, name=None):
-        self.char = char
-        self.name = name
+class AutoRunnerTests(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.app = app = AutoRunnerApp.__new__(AutoRunnerApp)
+        app.lock = threading.RLock()
+        app.running = True
+        app.ui_tasks = queue.SimpleQueue()
+        app.input_events = queue.SimpleQueue()
+        app.hold_worker_event = threading.Event()
+        app.autorun_active = False
+        app.autorun_key = 'w'
+        app.autorun_timeout = 300
+        app.presses_required = 3
+        app.key_press_timestamps = []
+        app.physically_down_keys = set()
+        app.is_recording_key = False
+        app.stop_timer_end_time = 0
+        app.mouse_hold_active = False
+        app.mouse_hold_pending = False
+        app.mouse_hold_end_time = 0
+        app.mouse_hold_enabled = True
+        app.autorun_mouse_buttons = (mouse.Button.x1, mouse.Button.x2)
+        app.side_buttons_down = set()
+        app.mouse_click_timestamps = []
+        app.left_button_down = False
+        app.keyboard_controller = Mock()
+        app.mouse_controller = Mock()
+        app.root = Mock()
+        app.listener = Mock()
+        app.mouse_listener = Mock()
+        app.icon = Mock()
 
-def run_stress_test():
-    print("=== STARTING FULL INTERACTIVE KEY SETTING & 10-CYCLE STRESS TEST ===")
-    
-    app = AutoRunnerApp(default_timeout=5.0, default_presses=3, default_key='w')
-    
-    # Run Tkinter mainloop in background thread
-    tk_thread = threading.Thread(target=app.root.mainloop, daemon=True)
-    tk_thread.start()
-    
-    # Test setting key to 'S' via recording mode
-    print("\n[Step 1] Simulating 'Pick Any Key' click and pressing 'S'...")
-    app.start_key_recording()
-    time.sleep(0.1)
-    
-    # Press 'S' to bind
-    s_key = MockKey(char='s')
-    app.on_press(s_key)
-    app.on_release(s_key)
-    time.sleep(0.1)
-    
-    assert app.get_canonical_key(app.autorun_key) == 's', f"Expected autorun_key='s', got {app.autorun_key}"
-    print("  -> Bound key to 'S' successfully!")
-    
-    # Now run 10 full on/off cycles with 'S'
-    print("\n[Step 2] Executing 10 Full On/Off Cycles with newly bound key 'S'...")
-    for cycle in range(1, 11):
-        print(f"\n--- Cycle {cycle}/10 (Key: 'S') ---")
-        
-        # 3 taps of 'S'
-        for tap in range(3):
-            app.on_press(s_key)
-            time.sleep(0.04)
-            app.on_release(s_key)
-            time.sleep(0.04)
-            
-        time.sleep(0.15)
-        
-        with app.lock:
-            active = app.autorun_active
-        print(f"  Status after 3 taps: {'ACTIVE' if active else 'IDLE'}")
-        assert active == True, f"Cycle {cycle} failed to activate on 3 taps of 'S'!"
-        
-        time.sleep(0.2) # Allow key pulses
-        
-        # Cancel with 'W' or Space
-        w_key = MockKey(char='w')
-        app.on_press(w_key)
-        time.sleep(0.04)
-        app.on_release(w_key)
-        time.sleep(0.1)
-        
-        with app.lock:
-            active = app.autorun_active
-        print(f"  Status after cancel key ('W'): {'ACTIVE' if active else 'IDLE'}")
-        assert active == False, f"Cycle {cycle} failed to cancel!"
-        print(f"  Cycle {cycle} PASSED.")
-        
-    print("\n[Step 3] Testing dynamic key switch to Arrow Up and 5 cycles...")
-    app.start_key_recording()
-    time.sleep(0.1)
-    up_key = keyboard.Key.up
-    app.on_press(up_key)
-    app.on_release(up_key)
-    time.sleep(0.1)
-    assert app.autorun_key == keyboard.Key.up
-    print("  -> Bound key to UP ARROW successfully!")
-    
-    for cycle in range(1, 6):
-        for tap in range(3):
-            app.on_press(up_key)
-            time.sleep(0.04)
-            app.on_release(up_key)
-            time.sleep(0.04)
-        time.sleep(0.15)
-        with app.lock:
-            assert app.autorun_active == True, f"Cycle {cycle} UP ARROW activation failed"
-        
-        # Cancel with Space
-        space_key = keyboard.Key.space
-        app.on_press(space_key)
-        time.sleep(0.04)
-        app.on_release(space_key)
-        time.sleep(0.1)
-        with app.lock:
-            assert app.autorun_active == False, f"Cycle {cycle} UP ARROW cancel failed"
-        print(f"  UP ARROW Cycle {cycle} PASSED.")
+    def tearDown(self):
+        self.app.running = False
+        self.app.hold_worker_event.set()
+        logging.disable(logging.NOTSET)
 
-    print("\n[Step 4] Clean exit test...")
-    app.quit_application()
-    print("\nSUCCESS: ALL TESTS AND 15 CYCLES PASSED WITHOUT A SINGLE ERROR OR CRASH!")
+    def tap(self, key='w'):
+        self.app.on_press(key)
+        self.app.on_release(key)
 
-if __name__ == "__main__":
-    run_stress_test()
+    def click(self, button=mouse.Button.left):
+        self.app.on_click(0, 0, button, True)
+        self.app.on_click(0, 0, button, False)
+
+    def activate_mouse(self):
+        for _ in range(3):
+            self.click()
+        self.app._hold_tick()
+        self.assertTrue(self.app.mouse_hold_active)
+
+    def test_100_rapid_autorun_cycles_and_immediate_cancel(self):
+        for _ in range(100):
+            for _ in range(3):
+                self.tap()
+            self.assertTrue(self.app.autorun_active)
+            self.app._hold_tick()
+            self.tap()
+            self.assertFalse(self.app.autorun_active)
+        self.assertEqual(self.app.keyboard_controller.release.call_count, 100)
+
+    def test_key_repeat_does_not_activate_or_cancel(self):
+        for _ in range(20):
+            self.app.on_press('w')
+        self.assertFalse(self.app.autorun_active)
+        self.app.on_release('w')
+        self.tap()
+        self.app.on_press('w')
+        self.assertTrue(self.app.autorun_active)
+        for _ in range(20):
+            self.app.on_press('w')
+        self.assertTrue(self.app.autorun_active)
+        self.app.on_release('w')
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_called_with('w')
+
+    def test_slow_key_taps_do_not_activate(self):
+        with patch('autorunner.time.monotonic', side_effect=[0, 1, 2]):
+            for _ in range(3):
+                self.tap()
+        self.assertFalse(self.app.autorun_active)
+
+    def test_key_change_releases_old_key_before_restart(self):
+        self.app.start_autorun()
+        self.app._hold_tick()
+        self.app.set_autorun_key(keyboard.Key.up)
+        self.app.keyboard_controller.release.assert_called_with('w')
+        for _ in range(3):
+            self.tap(keyboard.Key.up)
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_called_with(keyboard.Key.up)
+        self.tap('s')
+        self.assertFalse(self.app.autorun_active)
+
+    def test_mouse_starts_after_third_release_and_presses_only_once(self):
+        self.click()
+        self.click()
+        self.app.on_click(0, 0, mouse.Button.left, True)
+        self.app._hold_tick()
+        self.app.mouse_controller.press.assert_not_called()
+        self.app.on_click(0, 0, mouse.Button.left, False)
+        self.app._hold_tick()
+        for _ in range(20):
+            self.app._hold_tick()
+        self.app.mouse_controller.press.assert_called_once_with(mouse.Button.left)
+        self.assertTrue(self.app.mouse_hold_active)
+
+    def test_100_mouse_hold_release_cycles(self):
+        for _ in range(100):
+            self.activate_mouse()
+            self.click()
+            self.assertFalse(self.app.mouse_hold_active)
+        self.assertEqual(self.app.mouse_controller.release.call_count, 100)
+
+    def test_slow_mouse_clicks_and_other_buttons_do_not_activate(self):
+        for _ in range(3):
+            self.click(mouse.Button.right)
+        with patch('autorunner.time.monotonic', side_effect=[0, 1.1, 2.2]):
+            for _ in range(3):
+                self.click()
+        self.assertFalse(self.app.mouse_hold_active)
+
+    def test_holds_are_independent_and_escape_releases_both(self):
+        self.app.start_autorun()
+        self.activate_mouse()
+        self.click()
+        self.assertTrue(self.app.autorun_active)
+        self.activate_mouse()
+        self.tap('s')
+        self.assertTrue(self.app.mouse_hold_active)
+        self.app.start_autorun()
+        self.tap(keyboard.Key.esc)
+        self.assertFalse(self.app.autorun_active)
+        self.assertFalse(self.app.mouse_hold_active)
+
+    def test_auto_stop_both_and_restart(self):
+        self.app.start_autorun()
+        self.activate_mouse()
+        self.app.stop_timer_end_time = time.monotonic() - 1
+        self.app.mouse_hold_end_time = time.monotonic() - 1
+        self.app._hold_tick()
+        self.assertFalse(self.app.autorun_active)
+        self.assertFalse(self.app.mouse_hold_active)
+        self.app.start_autorun()
+        self.activate_mouse()
+        self.assertTrue(self.app.autorun_active)
+
+    def test_disable_mouse_releases_and_prevents_activation(self):
+        self.activate_mouse()
+        self.app.mouse_enabled_var = Mock()
+        self.app.mouse_enabled_var.get.return_value = False
+        self.app.on_mouse_enabled_changed()
+        for _ in range(3):
+            self.click()
+        self.assertFalse(self.app.mouse_hold_active)
+
+    def test_injected_inputs_are_filtered(self):
+        self.assertFalse(self.app.win32_event_filter(0, SimpleNamespace(flags=0x10)))
+        self.assertTrue(self.app.win32_event_filter(0, SimpleNamespace(flags=0)))
+        for flag in (1, 2, 3):
+            self.assertFalse(self.app.win32_mouse_event_filter(0, SimpleNamespace(flags=flag)))
+        self.assertTrue(self.app.win32_mouse_event_filter(0, SimpleNamespace(flags=0)))
+
+    def test_background_callbacks_never_call_tk(self):
+        self.app.start_autorun()
+        self.app.stop_autorun()
+        self.app.set_autorun_key('s')
+        self.app.show_window()
+        self.assertEqual(self.app.root.mock_calls, [])
+        self.assertFalse(self.app.ui_tasks.empty())
+
+    def test_real_worker_restarts_after_fast_stop_start(self):
+        worker = threading.Thread(target=self.app._persistent_key_hold_worker, daemon=True)
+        worker.start()
+        try:
+            for _ in range(25):
+                self.app.start_autorun()
+                self.app.stop_autorun()
+            pressed = threading.Event()
+            self.app.keyboard_controller.press.side_effect = lambda key: pressed.set()
+            self.app.enqueue_input(self.app.start_autorun)
+            self.assertTrue(pressed.wait(1), 'Worker lost the restart wakeup')
+        finally:
+            self.app.running = False
+            self.app.hold_worker_event.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+
+    def test_shutdown_releases_both_and_prevents_restart(self):
+        self.app.start_autorun()
+        self.activate_mouse()
+        self.app.quit_application()
+        self.assertFalse(self.app.autorun_active)
+        self.assertFalse(self.app.mouse_hold_active)
+        self.app.start_autorun()
+        self.assertFalse(self.app.autorun_active)
+        self.app.listener.stop.assert_called_once()
+        self.app.mouse_listener.stop.assert_called_once()
+
+    def test_each_side_button_toggles_autorun_for_100_cycles(self):
+        for button in (mouse.Button.x1, mouse.Button.x2):
+            for _ in range(100):
+                self.click(button)
+                self.assertTrue(self.app.autorun_active)
+                self.app._hold_tick()
+                self.click(button)
+                self.assertFalse(self.app.autorun_active)
+
+    def test_side_button_down_toggles_once_and_release_does_not_toggle(self):
+        for _ in range(5):
+            self.app.on_click(0, 0, mouse.Button.x1, True)
+        self.assertTrue(self.app.autorun_active)
+        self.app.on_click(0, 0, mouse.Button.x1, False)
+        self.assertTrue(self.app.autorun_active)
+        self.click(mouse.Button.x2)
+        self.assertFalse(self.app.autorun_active)
+
+    def test_side_button_selection_and_disabled_mode(self):
+        self.app.mouse_toggle_var = Mock()
+        self.app.mouse_toggle_var.get.return_value = 'Mouse 5 only'
+        self.app.on_mouse_toggle_changed()
+        self.click(mouse.Button.x1)
+        self.assertFalse(self.app.autorun_active)
+        self.click(mouse.Button.x2)
+        self.assertTrue(self.app.autorun_active)
+        self.app.stop_all()
+        self.app.mouse_toggle_var.get.return_value = 'Disabled'
+        self.app.on_mouse_toggle_changed()
+        self.click(mouse.Button.x1)
+        self.click(mouse.Button.x2)
+        self.assertFalse(self.app.autorun_active)
+
+    def test_side_buttons_do_not_change_left_hold_or_key_binding(self):
+        self.activate_mouse()
+        self.click(mouse.Button.x1)
+        self.click(mouse.Button.x2)
+        self.assertTrue(self.app.mouse_hold_active)
+        self.assertFalse(self.app.autorun_active)
+        self.app.is_recording_key = True
+        self.click(mouse.Button.x1)
+        self.assertFalse(self.app.autorun_active)
+        self.assertEqual(self.app.autorun_key, 'w')
+
+    def test_side_button_toasts_queued_on_start_and_stop(self):
+        self.app._update_toast_ui = Mock()
+        self.click(mouse.Button.x1)
+        self.click(mouse.Button.x2)
+        self.app._update_toast_ui.assert_not_called()
+        while not self.app.ui_tasks.empty():
+            self.app.ui_tasks.get_nowait()()
+        self.assertEqual(self.app._update_toast_ui.call_args_list, [
+            (('AutoRun (W): ACTIVE', '#2ecc71'),),
+            (('AutoRun (W): STOPPED', '#e74c3c'),),
+        ])
+
+
+if __name__ == '__main__':
+    unittest.main()

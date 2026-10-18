@@ -6,7 +6,7 @@ import subprocess
 try:
     from PIL import Image, ImageDraw
     import pystray
-    from pynput import keyboard
+    from pynput import keyboard, mouse
 except ImportError:
     print("[AutoRunner] Missing dependencies globally. Installing via pip...")
     try:
@@ -14,7 +14,7 @@ except ImportError:
         print("[AutoRunner] Dependencies installed successfully! Booting application...")
         from PIL import Image, ImageDraw
         import pystray
-        from pynput import keyboard
+        from pynput import keyboard, mouse
     except Exception as e:
         print(f"[AutoRunner] Critical Error: Failed to automatically install dependencies: {e}")
         print("Please run your Command Prompt as Administrator and manually run:")
@@ -26,6 +26,7 @@ import time
 import argparse
 import logging
 import threading
+import queue
 import tkinter as tk
 from tkinter import ttk
 
@@ -60,18 +61,32 @@ KEY_PRESETS = {
     "C (Crouch)": "c",
 }
 
+MOUSE_TOGGLE_PRESETS = {
+    "Mouse 4 or 5": (mouse.Button.x1, mouse.Button.x2),
+    "Mouse 4 only": (mouse.Button.x1,),
+    "Mouse 5 only": (mouse.Button.x2,),
+    "Disabled": (),
+}
+
 class AutoRunnerApp:
     def __init__(self, default_timeout=300.0, default_presses=3, default_key='w'):
         self.lock = threading.RLock()
-        self.key_io_lock = threading.RLock()
         self.running = True
+        self.ui_tasks = queue.SimpleQueue()
+        self.input_events = queue.SimpleQueue()
+        self.mouse_hold_active = False
+        self.mouse_hold_pending = False
+        self.mouse_hold_end_time = 0.0
+        self.mouse_click_timestamps = []
+        self.left_button_down = False
+        self.mouse_hold_enabled = True
+        self.autorun_mouse_buttons = MOUSE_TOGGLE_PRESETS["Mouse 4 or 5"]
+        self.side_buttons_down = set()
         
         # State variables
         self.autorun_active = False
         self.key_press_timestamps = []
         self.physically_down_keys = set()
-        self.last_activation_time = 0.0
-        self.stop_timer = None
         self.stop_timer_end_time = 0.0
         
         # Event for persistent key-holding worker thread
@@ -85,7 +100,9 @@ class AutoRunnerApp:
         
         # IO Controllers
         self.keyboard_controller = keyboard.Controller()
+        self.mouse_controller = mouse.Controller()
         self.listener = None
+        self.mouse_listener = None
         self.icon = None
         
         # Static brand icon for system tray
@@ -95,7 +112,7 @@ class AutoRunnerApp:
         # Tkinter UI Main Window Setup
         self.root = tk.Tk()
         self.root.title("AutoRunner Panel")
-        self.root.geometry("400x620")
+        self.root.geometry("440x760")
         self.root.resizable(False, False)
         self.root.configure(bg="#121212")
         
@@ -116,6 +133,9 @@ class AutoRunnerApp:
         self.show_overlay_var = tk.BooleanVar(value=True)
         self.current_key_display_var = tk.StringVar(value=self.get_key_display_name())
         self.preset_var = tk.StringVar(value="Select preset...")
+        self.mouse_enabled_var = tk.BooleanVar(value=True)
+        self.mouse_toggle_var = tk.StringVar(value="Mouse 4 or 5")
+        self.mouse_status_var = tk.StringVar(value="Left mouse: ready (triple-click to hold)")
         
         # Build layout & create pre-allocated toast
         self.build_gui()
@@ -135,6 +155,10 @@ class AutoRunnerApp:
         
         # Start periodic GUI updater loop
         self.update_gui_loop()
+
+    def post_ui(self, callback):
+        """Never call Tk from a hook/worker thread, especially while holding lock."""
+        self.ui_tasks.put(callback)
 
     def get_canonical_key(self, key):
         """Converts any pynput Key or string into a standardized, comparable object."""
@@ -265,13 +289,13 @@ class AutoRunnerApp:
 
     def show_overlay_toast(self, text, color):
         """Schedules showing the pre-allocated toast safely on the Tkinter main thread."""
-        if not self.show_overlay_var.get():
-            return
-        self.root.after(0, lambda: self._update_toast_ui(text, color))
+        self.post_ui(lambda: self._update_toast_ui(text, color))
 
     def _update_toast_ui(self, text, color):
         """Updates and displays the pre-allocated toast window."""
         try:
+            if not self.show_overlay_var.get():
+                return
             if self.toast_hide_timer_id is not None:
                 self.root.after_cancel(self.toast_hide_timer_id)
                 self.toast_hide_timer_id = None
@@ -367,7 +391,7 @@ class AutoRunnerApp:
         
         # Pick Key Button
         self.btn_pick_key = tk.Button(
-            key_box_frame, text="⌨️ Pick Any Key", font=("Segoe UI", 8, "bold"),
+            key_box_frame, text="Pick Any Key", font=("Segoe UI", 8, "bold"),
             bg="#2c3e50", fg="#ffffff", activebackground="#34495e", activeforeground="#ffffff",
             relief="flat", bd=0, padx=10, pady=5, cursor="hand2", command=self.start_key_recording
         )
@@ -397,6 +421,19 @@ class AutoRunnerApp:
         )
         self.scale_presses.pack(fill="x")
 
+        toggle_frame = tk.Frame(controls_frame, bg="#121212")
+        toggle_frame.pack(fill="x", pady=(8, 2))
+        tk.Label(
+            toggle_frame, text="Single-click autorun toggle:", font=("Segoe UI", 9),
+            fg="#ffffff", bg="#121212",
+        ).pack(side="left")
+        toggle_combo = ttk.Combobox(
+            toggle_frame, textvariable=self.mouse_toggle_var,
+            values=list(MOUSE_TOGGLE_PRESETS), state="readonly", width=17,
+        )
+        toggle_combo.pack(side="right")
+        toggle_combo.bind("<<ComboboxSelected>>", self.on_mouse_toggle_changed)
+
         # Slide 2: Timeout Value (10s - 600s)
         lbl_timeout_title = tk.Label(
             controls_frame, text="Auto-Stop Timeout Duration (Seconds):", 
@@ -421,6 +458,26 @@ class AutoRunnerApp:
             highlightthickness=0, bd=0
         )
         self.chk_overlay.pack(anchor="w", pady=(8, 2))
+
+        tk.Checkbutton(
+            controls_frame, text="Triple-click left mouse to hold; click once to release",
+            variable=self.mouse_enabled_var, command=self.on_mouse_enabled_changed,
+            font=("Segoe UI", 9), bg="#121212", fg="#ffffff",
+            selectcolor="#1e1e1e", activebackground="#121212",
+            activeforeground="#ffffff", highlightthickness=0, bd=0,
+        ).pack(anchor="w", pady=(10, 2))
+        tk.Label(
+            controls_frame, textvariable=self.mouse_status_var,
+            font=("Segoe UI", 9), fg="#2ecc71", bg="#121212",
+        ).pack(anchor="w", pady=(2, 4))
+        tk.Label(
+            controls_frame, text="Escape releases both holds. Auto-stop applies to both.",
+            font=("Segoe UI", 9), fg="#95a5a6", bg="#121212",
+        ).pack(anchor="w", pady=(0, 4))
+        tk.Button(
+            controls_frame, text="Release All Holds (Esc)", command=self.stop_all,
+            bg="#c0392b", fg="#ffffff", relief="flat", pady=6,
+        ).pack(fill="x", pady=4)
         
         # 4. Action Buttons Footer
         footer_frame = tk.Frame(self.root, bg="#121212")
@@ -444,7 +501,7 @@ class AutoRunnerApp:
         """Puts the app into key listening mode to capture the next physical keypress."""
         with self.lock:
             self.is_recording_key = True
-        self.btn_pick_key.config(text="🔴 Press Any Key...", bg="#e67e22", fg="#ffffff")
+        self.btn_pick_key.config(text="Press Any Key...", bg="#e67e22", fg="#ffffff")
         self.key_badge.config(text="...", fg="#f39c12", bg="#2c3e50")
         logging.info("Listening for next keypress to bind as autorun key...")
 
@@ -459,14 +516,14 @@ class AutoRunnerApp:
             key_name = self.get_key_display_name(new_key)
             logging.info(f"Autorun key set to: {key_name} ({repr(new_key)})")
             
-        self.root.after(0, self.update_key_ui)
+        self.post_ui(self.update_key_ui)
 
     def update_key_ui(self):
         """Updates GUI labels to reflect the current autorun key."""
         key_name = self.get_key_display_name()
         self.current_key_display_var.set(key_name)
         self.key_badge.config(text=key_name, fg="#3498db", bg="#2c3e50")
-        self.btn_pick_key.config(text="⌨️ Pick Any Key", bg="#2c3e50", fg="#ffffff")
+        self.btn_pick_key.config(text="Pick Any Key", bg="#2c3e50", fg="#ffffff")
         self.lbl_presses_title.config(text=f"{key_name} Presses Required to Activate (2 - 5):")
 
     def on_preset_selected(self, event=None):
@@ -497,7 +554,7 @@ class AutoRunnerApp:
     def show_window(self, icon=None, item=None):
         """Thread-safely restores and focuses the Tkinter GUI window."""
         logging.info("Restoring configuration panel from system tray.")
-        self.root.after(0, self._restore_window)
+        self.post_ui(self._restore_window)
 
     def _restore_window(self):
         self.root.deiconify()
@@ -507,10 +564,9 @@ class AutoRunnerApp:
     def quit_application(self, icon=None, item=None):
         """Terminates listener, background worker, system tray, and Tkinter for a clean exit."""
         logging.info("Terminating application...")
-        self.running = False
-        
-        # Stop autorun (releases key)
-        self.stop_autorun(reason="Application shutdown")
+        with self.lock:
+            self.running = False
+            self.stop_all(reason="Application shutdown")
         
         # Wake up hold worker to let it terminate cleanly
         self.hold_worker_event.set()
@@ -521,6 +577,8 @@ class AutoRunnerApp:
                 self.listener.stop()
             except Exception as e:
                 logging.error(f"Error stopping listener: {e}")
+        if self.mouse_listener:
+            self.mouse_listener.stop()
             
         # Stop system tray icon safely
         if self.icon:
@@ -530,10 +588,19 @@ class AutoRunnerApp:
                 logging.error(f"Error stopping system tray icon: {e}")
             
         # Destroy Tkinter root window
-        self.root.after(0, self.root.destroy)
+        self.post_ui(self.root.destroy)
 
     def update_gui_loop(self):
         """Periodic loop running on the Tkinter main thread to refresh the monitor panel."""
+        while True:
+            try:
+                callback = self.ui_tasks.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception:
+                logging.exception("UI update failed")
         if not self.running:
             return
             
@@ -541,11 +608,14 @@ class AutoRunnerApp:
             is_active = self.autorun_active
             end_time = self.stop_timer_end_time
             current_key_name = self.get_key_display_name()
+            mouse_active = self.mouse_hold_active
+            mouse_end = self.mouse_hold_end_time
+            mouse_enabled = self.mouse_hold_enabled
             
         if is_active:
             self.status_var.set("ACTIVE")
             self.status_disp.config(fg="#2ecc71")
-            remaining = max(0.0, end_time - time.time())
+            remaining = max(0.0, end_time - time.monotonic())
             self.timer_var.set(f"{remaining:.1f}s remaining [{current_key_name}]")
             self.timer_disp.config(fg="#2ecc71")
         else:
@@ -554,75 +624,75 @@ class AutoRunnerApp:
             self.timer_var.set(f"Standby (Tap {current_key_name} {self.presses_required}x to trigger)")
             self.timer_disp.config(fg="#7f8c8d")
             
-        self.root.after(100, self.update_gui_loop)
+        if mouse_active:
+            self.mouse_status_var.set(f"Left mouse: HOLDING ({max(0, mouse_end - time.monotonic()):.0f}s) - click to release")
+        else:
+            self.mouse_status_var.set("Left mouse: ready (triple-click to hold)" if mouse_enabled else "Left mouse hold: disabled")
+        if self.icon:
+            active = is_active or mouse_active
+            if getattr(self, '_tray_active', None) != active:
+                self.icon.icon = self.create_status_icon(active)
+                self._tray_active = active
+        self.root.after(50, self.update_gui_loop)
 
     def start_autorun(self):
-        """Activates autorun: wakes up the persistent key hold worker and starts the auto-stop timer."""
+        """Activate autorun with a deadline checked by the input worker."""
         with self.lock:
-            if self.autorun_active:
+            if self.autorun_active or not self.running:
                 return
             
             key_name = self.get_key_display_name()
             logging.info(f"=== ACTIVATING AUTORUN (Holding '{key_name}') ===")
             self.autorun_active = True
-            self.last_activation_time = time.time()
-            self.stop_timer_end_time = time.time() + self.autorun_timeout
-            
-            # Start timer for auto-stop
-            if self.stop_timer:
-                self.stop_timer.cancel()
-            self.stop_timer = threading.Timer(self.autorun_timeout, self._on_timeout_stop)
-            self.stop_timer.daemon = True
-            self.stop_timer.start()
-            logging.info(f"Auto-stop timer scheduled for {self.autorun_timeout} seconds.")
+            self.key_press_timestamps.clear()
+            self.stop_timer_end_time = time.monotonic() + self.autorun_timeout
             
             # Trigger custom floating overlay toast
-            self.show_overlay_toast(f"🏃‍♂️ AutoRun ({key_name}): ACTIVE", "#2ecc71")
+            self.show_overlay_toast(f"AutoRun ({key_name}): ACTIVE", "#2ecc71")
             
             # Wake up persistent key-hold worker thread
             self.hold_worker_event.set()
 
     def _persistent_key_hold_worker(self):
-        """
-        Persistent background thread that simulates continuous physical key holds.
-        Sleeps completely when idle with zero overhead or key spam.
-        """
-        logging.info("Persistent KeyHoldWorker thread started.")
+        """Process physical inputs away from Windows hooks; serialize all hold I/O."""
         while self.running:
-            # Sleep unconditionally until awakened by start_autorun()
-            self.hold_worker_event.wait()
-            if not self.running:
-                break
-            
-            # While autorun is active, pulse the key down at 50ms intervals
-            while self.running:
-                with self.lock:
-                    if not self.autorun_active:
-                        break
-                    active_key = self.autorun_key
-                    
-                try:
-                    with self.key_io_lock:
-                        self.keyboard_controller.press(active_key)
-                except Exception as e:
-                    logging.error(f"Error in KeyHoldWorker pressing key: {e}")
-                time.sleep(0.05)
-                
-            # When autorun is deactivated, ensure key is physically released ONCE
-            with self.lock:
-                release_key = self.autorun_key
-            try:
-                with self.key_io_lock:
-                    self.keyboard_controller.release(release_key)
-                logging.info(f"KeyHoldWorker released key '{self.get_key_display_name(release_key)}'.")
-            except Exception as e:
-                logging.error(f"Failed to release key in KeyHoldWorker: {e}")
-                
-            # Reset event and wait until NEXT activation
+            self.hold_worker_event.wait(0.05)
             self.hold_worker_event.clear()
+            try:
+                while self.running:
+                    try:
+                        callback, args = self.input_events.get_nowait()
+                    except queue.Empty:
+                        break
+                    callback(*args)
+                self._hold_tick()
+            except Exception:
+                logging.exception("Input worker error; releasing holds")
+                self.stop_all(reason="Input error")
+
+    def enqueue_input(self, callback, *args):
+        self.input_events.put((callback, args))
+        self.hold_worker_event.set()
+
+    def _hold_tick(self):
+        with self.lock:
+            if not self.running:
+                return
+            now = time.monotonic()
+            if self.autorun_active:
+                if now >= self.stop_timer_end_time:
+                    self.stop_autorun(reason="Auto-stop timeout")
+                else:
+                    self.keyboard_controller.press(self.autorun_key)
+            if self.mouse_hold_active:
+                if now >= self.mouse_hold_end_time:
+                    self.stop_mouse_hold(reason="Auto-stop timeout")
+                elif self.mouse_hold_pending:
+                    self.mouse_controller.press(mouse.Button.left)
+                    self.mouse_hold_pending = False
 
     def stop_autorun(self, reason="User manual cancel"):
-        """Deactivates autorun and cancels the auto-stop timer."""
+        """Release immediately under the same lock used for key presses."""
         with self.lock:
             if not self.autorun_active:
                 return
@@ -631,20 +701,94 @@ class AutoRunnerApp:
             logging.info(f"=== STOPPING AUTORUN ({reason}) ===")
             self.autorun_active = False
             self.stop_timer_end_time = 0.0
+            self.key_press_timestamps.clear()
+            try:
+                self.keyboard_controller.release(self.autorun_key)
+            except Exception:
+                logging.exception("Failed to release autorun key")
             
-            # Cancel timer
-            if self.stop_timer:
-                self.stop_timer.cancel()
-                self.stop_timer = None
-                logging.info("Auto-stop timer cancelled.")
-                
             # Trigger custom floating overlay toast
-            self.show_overlay_toast(f"🛑 AutoRun ({key_name}): STOPPED", "#e74c3c")
+            self.show_overlay_toast(f"AutoRun ({key_name}): STOPPED", "#e74c3c")
 
-    def _on_timeout_stop(self):
-        """Called by the timer thread when the autorun timeout is reached."""
-        logging.info("Auto-stop timer elapsed.")
-        self.stop_autorun(reason=f"Reached {self.autorun_timeout}s timeout limit")
+    def on_mouse_enabled_changed(self):
+        with self.lock:
+            self.mouse_hold_enabled = self.mouse_enabled_var.get()
+            self.mouse_click_timestamps.clear()
+            if not self.mouse_hold_enabled:
+                self.stop_mouse_hold(reason="Disabled in settings")
+
+    def on_mouse_toggle_changed(self, event=None):
+        with self.lock:
+            self.autorun_mouse_buttons = MOUSE_TOGGLE_PRESETS[self.mouse_toggle_var.get()]
+
+    def on_click(self, x, y, button, pressed):
+        if button in (mouse.Button.x1, mouse.Button.x2):
+            with self.lock:
+                if not self.running:
+                    return
+                if not pressed:
+                    self.side_buttons_down.discard(button)
+                elif button not in self.side_buttons_down:
+                    self.side_buttons_down.add(button)
+                    if button in self.autorun_mouse_buttons and not self.is_recording_key:
+                        if self.autorun_active:
+                            self.stop_autorun(reason="Mouse side button toggle")
+                        else:
+                            self.start_autorun()
+            return
+        if button != mouse.Button.left:
+            return
+        with self.lock:
+            if not self.running:
+                return
+            if pressed:
+                if self.left_button_down:
+                    return
+                self.left_button_down = True
+                if self.mouse_hold_active:
+                    self.stop_mouse_hold(reason="Physical left click")
+                    return
+                if self.mouse_hold_enabled:
+                    now = time.monotonic()
+                    self.mouse_click_timestamps = [t for t in self.mouse_click_timestamps if now - t <= 1.0]
+                    self.mouse_click_timestamps.append(now)
+            else:
+                if not self.left_button_down:
+                    return
+                self.left_button_down = False
+                if self.mouse_hold_enabled and len(self.mouse_click_timestamps) >= 3:
+                    # Hold only after the third release so it cannot undo the hold.
+                    if time.monotonic() - self.mouse_click_timestamps[-3] <= 1.0:
+                        self.mouse_hold_active = True
+                        self.mouse_hold_pending = True
+                        self.mouse_hold_end_time = time.monotonic() + self.autorun_timeout
+                        self.hold_worker_event.set()
+                        self.show_overlay_toast("Left mouse: HOLDING", "#2ecc71")
+                    self.mouse_click_timestamps.clear()
+
+    def stop_mouse_hold(self, reason="User manual cancel"):
+        with self.lock:
+            self.mouse_click_timestamps.clear()
+            if not self.mouse_hold_active:
+                return
+            self.mouse_hold_active = False
+            self.mouse_hold_pending = False
+            self.mouse_hold_end_time = 0.0
+            try:
+                self.mouse_controller.release(mouse.Button.left)
+            except Exception:
+                logging.exception("Failed to release left mouse button")
+            logging.info("Mouse hold stopped: %s", reason)
+            self.show_overlay_toast("Left mouse: RELEASED", "#e74c3c")
+
+    def stop_all(self, reason="Release all"):
+        with self.lock:
+            self.stop_autorun(reason)
+            self.stop_mouse_hold(reason)
+            self.key_press_timestamps.clear()
+
+    def win32_mouse_event_filter(self, msg, data):
+        return not (getattr(data, 'flags', 0) & 0x03)
 
     def win32_event_filter(self, msg, data):
         """
@@ -666,8 +810,12 @@ class AutoRunnerApp:
             return
 
         with self.lock:
+            if not self.running:
+                return
             is_repeat = c_key in self.physically_down_keys
             self.physically_down_keys.add(c_key)
+            if self.matches_key(key, keyboard.Key.esc):
+                self.stop_all(reason="Escape")
             
             # 1. Key Recording Mode
             if self.is_recording_key:
@@ -675,7 +823,7 @@ class AutoRunnerApp:
                     if key == keyboard.Key.esc:
                         logging.info("Key recording cancelled by Escape.")
                         self.is_recording_key = False
-                        self.root.after(0, self.update_key_ui)
+                        self.post_ui(self.update_key_ui)
                     else:
                         if hasattr(key, 'char') and key.char is not None:
                             new_key = key.char.lower()
@@ -688,14 +836,13 @@ class AutoRunnerApp:
                         self.key_press_timestamps.clear()
                         key_name = self.get_key_display_name(new_key)
                         logging.info(f"Autorun key set to: {key_name} ({repr(new_key)})")
-                        self.root.after(0, self.update_key_ui)
+                        self.post_ui(self.update_key_ui)
                 return
 
             # 2. Check if we need to STOP active autorun
             if self.autorun_active:
-                # Grace period: ignore the activation key for 350ms after activation
-                time_since_activation = time.time() - self.last_activation_time
-                if self.matches_key(key, self.autorun_key) and time_since_activation < 0.35:
+                # Only a fresh physical press cancels, never held-key repeats.
+                if is_repeat:
                     return
 
                 # Interruption keys: configured key itself, WASD, arrow keys, space, esc
@@ -720,7 +867,7 @@ class AutoRunnerApp:
 
             # 3. Check if we need to ACTIVATE autorun
             if not is_repeat and self.matches_key(key, self.autorun_key):
-                now = time.time()
+                now = time.monotonic()
                 self.key_press_timestamps.append(now)
                 required = self.presses_required
                 if len(self.key_press_timestamps) > required:
@@ -747,18 +894,25 @@ class AutoRunnerApp:
         """Starts the keyhook listener, launches the system tray in a background thread, and runs Tkinter."""
         logging.info("Starting AutoRunner Listener...")
         self.listener = keyboard.Listener(
-            on_press=self.on_press,
-            on_release=self.on_release,
+            on_press=lambda key: self.enqueue_input(self.on_press, key),
+            on_release=lambda key: self.enqueue_input(self.on_release, key),
             win32_event_filter=self.win32_event_filter
         )
         self.listener.daemon = True
         self.listener.start()
         logging.info("Keyboard listener thread started.")
+        self.mouse_listener = mouse.Listener(
+            on_click=lambda x, y, button, pressed: self.enqueue_input(self.on_click, x, y, button, pressed),
+            win32_event_filter=self.win32_mouse_event_filter,
+        )
+        self.mouse_listener.daemon = True
+        self.mouse_listener.start()
 
         # System tray menu setup
         menu = pystray.Menu(
             pystray.MenuItem("Open Settings GUI", self.show_window, default=True),
             pystray.MenuItem("Toggle Autorun", lambda icon, item: self.stop_autorun() if self.autorun_active else self.start_autorun()),
+            pystray.MenuItem("Release All Holds", lambda icon, item: self.stop_all()),
             pystray.MenuItem("Exit Application", self.quit_application)
         )
 
