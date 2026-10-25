@@ -85,6 +85,9 @@ class AutoRunnerApp:
         
         # State variables
         self.autorun_active = False
+        self.hold_shift_enabled = False
+        self.keyboard_shortcuts_enabled = True
+        self.shift_held = False
         self.key_press_timestamps = []
         self.physically_down_keys = set()
         self.stop_timer_end_time = 0.0
@@ -112,7 +115,7 @@ class AutoRunnerApp:
         # Tkinter UI Main Window Setup
         self.root = tk.Tk()
         self.root.title("AutoRunner Panel")
-        self.root.geometry("440x760")
+        self.root.geometry("440x580")
         self.root.resizable(False, False)
         self.root.configure(bg="#121212")
         
@@ -131,6 +134,8 @@ class AutoRunnerApp:
         self.presses_var = tk.IntVar(value=self.presses_required)
         self.timeout_var = tk.IntVar(value=int(self.autorun_timeout))
         self.show_overlay_var = tk.BooleanVar(value=True)
+        self.hold_shift_var = tk.BooleanVar(value=False)
+        self.keyboard_shortcuts_var = tk.BooleanVar(value=True)
         self.current_key_display_var = tk.StringVar(value=self.get_key_display_name())
         self.preset_var = tk.StringVar(value="Select preset...")
         self.mouse_enabled_var = tk.BooleanVar(value=True)
@@ -319,22 +324,16 @@ class AutoRunnerApp:
             logging.error(f"Error hiding toast window: {e}")
 
     def build_gui(self):
-        """Constructs a premium, modern dark-themed GUI layout."""
+        """Constructs the compact dark-themed control panel."""
         # 1. Main Header
-        header_frame = tk.Frame(self.root, bg="#121212", pady=10)
+        header_frame = tk.Frame(self.root, bg="#121212", pady=6)
         header_frame.pack(fill="x")
         
         title_label = tk.Label(
-            header_frame, text="AUTORUNNER", font=("Segoe UI", 17, "bold"),
+            header_frame, text="AUTORUNNER", font=("Segoe UI", 14, "bold"),
             fg="#ffffff", bg="#121212"
         )
         title_label.pack()
-        
-        subtitle_label = tk.Label(
-            header_frame, text="Global Autorun & Key Simulation Panel", font=("Segoe UI", 8),
-            fg="#7f8c8d", bg="#121212"
-        )
-        subtitle_label.pack()
         
         divider = tk.Frame(self.root, height=1, bg="#2c3e50")
         divider.pack(fill="x", padx=20)
@@ -343,29 +342,17 @@ class AutoRunnerApp:
         monitor_frame = tk.Frame(self.root, bg="#1e1e1e", bd=1, relief="solid", highlightbackground="#2c3e50")
         monitor_frame.pack(fill="x", padx=20, pady=10)
         
-        status_label_title = tk.Label(
-            monitor_frame, text="SYSTEM STATUS", font=("Segoe UI", 8, "bold"),
-            fg="#95a5a6", bg="#1e1e1e"
-        )
-        status_label_title.pack(anchor="w", padx=15, pady=(6, 2))
-        
         self.status_disp = tk.Label(
-            monitor_frame, textvariable=self.status_var, font=("Segoe UI", 22, "bold"),
+            monitor_frame, textvariable=self.status_var, font=("Segoe UI", 15, "bold"),
             fg="#95a5a6", bg="#1e1e1e"
         )
-        self.status_disp.pack(anchor="w", padx=15)
-        
-        timer_label_title = tk.Label(
-            monitor_frame, text="AUTO-STOP COUNTDOWN", font=("Segoe UI", 8, "bold"),
-            fg="#95a5a6", bg="#1e1e1e"
-        )
-        timer_label_title.pack(anchor="w", padx=15, pady=(6, 2))
+        self.status_disp.pack(anchor="w", padx=10, pady=(5, 0))
         
         self.timer_disp = tk.Label(
-            monitor_frame, textvariable=self.timer_var, font=("Segoe UI", 11, "bold"),
+            monitor_frame, textvariable=self.timer_var, font=("Segoe UI", 9),
             fg="#ecf0f1", bg="#1e1e1e"
         )
-        self.timer_disp.pack(anchor="w", padx=15, pady=(0, 10))
+        self.timer_disp.pack(anchor="w", padx=10, pady=(0, 5))
 
         # 3. Settings Control Panel
         controls_frame = tk.Frame(self.root, bg="#121212")
@@ -379,7 +366,7 @@ class AutoRunnerApp:
         lbl_key_title.pack(anchor="w", pady=(4, 2))
         
         key_box_frame = tk.Frame(controls_frame, bg="#1e1e1e", bd=1, relief="solid", highlightbackground="#34495e")
-        key_box_frame.pack(fill="x", pady=(0, 8), ipady=4)
+        key_box_frame.pack(fill="x", pady=(0, 4))
         
         # Current Key Badge
         self.key_badge = tk.Label(
@@ -406,15 +393,42 @@ class AutoRunnerApp:
         self.combo_presets.pack(side="right", padx=10, pady=4)
         self.combo_presets.bind("<<ComboboxSelected>>", self.on_preset_selected)
         
+        self.chk_hold_shift = tk.Checkbutton(
+            controls_frame, text="Hold Shift with autorun (sprint)",
+            variable=self.hold_shift_var, command=self.on_hold_shift_changed,
+            font=("Segoe UI", 9), bg="#121212", fg="#ffffff",
+            selectcolor="#1e1e1e", activebackground="#121212",
+            activeforeground="#ffffff", highlightthickness=0, bd=0,
+        )
+        self.chk_hold_shift.pack(anchor="w", pady=(2, 4))
+
+        self.chk_keyboard_shortcuts = tk.Checkbutton(
+            controls_frame, text="Keyboard shortcuts (uncheck for mouse only)",
+            variable=self.keyboard_shortcuts_var, command=self.on_keyboard_shortcuts_changed,
+            font=("Segoe UI", 9), bg="#121212", fg="#ffffff",
+            selectcolor="#1e1e1e", activebackground="#121212",
+            activeforeground="#ffffff", highlightthickness=0, bd=0,
+        )
+        self.chk_keyboard_shortcuts.pack(anchor="w", pady=(0, 4))
+
+        sliders = tk.Frame(controls_frame, bg="#121212")
+        sliders.pack(fill="x")
+        sliders.columnconfigure(0, weight=1, uniform="settings")
+        sliders.columnconfigure(1, weight=1, uniform="settings")
+        presses_frame = tk.Frame(sliders, bg="#121212")
+        presses_frame.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        timeout_frame = tk.Frame(sliders, bg="#121212")
+        timeout_frame.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
         # Slide 1: Presses Count (2-5)
         self.lbl_presses_title = tk.Label(
-            controls_frame, text=f"{self.get_key_display_name()} Presses Required to Activate (2 - 5):", 
+            presses_frame, text="Activation taps (2 - 5):", 
             font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
         )
         self.lbl_presses_title.pack(anchor="w", pady=(4, 2))
         
         self.scale_presses = tk.Scale(
-            controls_frame, from_=2, to=5, orient="horizontal", 
+            presses_frame, from_=2, to=5, orient="horizontal", 
             variable=self.presses_var, bg="#1e1e1e", fg="#ffffff", 
             highlightthickness=0, troughcolor="#2c3e50", activebackground="#3498db",
             command=self.on_presses_changed
@@ -436,13 +450,13 @@ class AutoRunnerApp:
 
         # Slide 2: Timeout Value (10s - 600s)
         lbl_timeout_title = tk.Label(
-            controls_frame, text="Auto-Stop Timeout Duration (Seconds):", 
+            timeout_frame, text="Auto-stop (seconds):", 
             font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
         )
-        lbl_timeout_title.pack(anchor="w", pady=(8, 2))
+        lbl_timeout_title.pack(anchor="w", pady=(4, 2))
         
         self.scale_timeout = tk.Scale(
-            controls_frame, from_=10, to=600, orient="horizontal", resolution=10,
+            timeout_frame, from_=10, to=600, orient="horizontal", resolution=10,
             variable=self.timeout_var, bg="#1e1e1e", fg="#ffffff",
             highlightthickness=0, troughcolor="#2c3e50", activebackground="#3498db",
             command=self.on_timeout_changed
@@ -451,7 +465,7 @@ class AutoRunnerApp:
         
         # Overlay Toggle Checkbox
         self.chk_overlay = tk.Checkbutton(
-            controls_frame, text="Enable Screen Overlay Toast (Shows over Games/Apps)", 
+            controls_frame, text="Show status overlay", 
             variable=self.show_overlay_var, font=("Segoe UI", 8),
             bg="#121212", fg="#ffffff", selectcolor="#1e1e1e",
             activebackground="#121212", activeforeground="#ffffff",
@@ -465,13 +479,13 @@ class AutoRunnerApp:
             font=("Segoe UI", 9), bg="#121212", fg="#ffffff",
             selectcolor="#1e1e1e", activebackground="#121212",
             activeforeground="#ffffff", highlightthickness=0, bd=0,
-        ).pack(anchor="w", pady=(10, 2))
+        ).pack(anchor="w", pady=(4, 2))
         tk.Label(
             controls_frame, textvariable=self.mouse_status_var,
             font=("Segoe UI", 9), fg="#2ecc71", bg="#121212",
         ).pack(anchor="w", pady=(2, 4))
         tk.Label(
-            controls_frame, text="Escape releases both holds. Auto-stop applies to both.",
+            controls_frame, text="Escape releases all holds. Auto-stop applies to all.",
             font=("Segoe UI", 9), fg="#95a5a6", bg="#121212",
         ).pack(anchor="w", pady=(0, 4))
         tk.Button(
@@ -524,7 +538,7 @@ class AutoRunnerApp:
         self.current_key_display_var.set(key_name)
         self.key_badge.config(text=key_name, fg="#3498db", bg="#2c3e50")
         self.btn_pick_key.config(text="Pick Any Key", bg="#2c3e50", fg="#ffffff")
-        self.lbl_presses_title.config(text=f"{key_name} Presses Required to Activate (2 - 5):")
+        self.lbl_presses_title.config(text="Activation taps (2 - 5):")
 
     def on_preset_selected(self, event=None):
         """Callback when user picks a preset from the combobox."""
@@ -539,6 +553,12 @@ class AutoRunnerApp:
             self.presses_required = int(val)
             self.key_press_timestamps.clear()
             logging.info(f"Configuration changed: Presses to activate set to {self.presses_required}")
+
+    def on_keyboard_shortcuts_changed(self):
+        with self.lock:
+            self.keyboard_shortcuts_enabled = self.keyboard_shortcuts_var.get()
+            self.key_press_timestamps.clear()
+        self.scale_presses.config(state="normal" if self.keyboard_shortcuts_enabled else "disabled")
 
     def on_timeout_changed(self, val):
         """Callback when timeout slider is dragged."""
@@ -611,6 +631,8 @@ class AutoRunnerApp:
             mouse_active = self.mouse_hold_active
             mouse_end = self.mouse_hold_end_time
             mouse_enabled = self.mouse_hold_enabled
+            keyboard_enabled = self.keyboard_shortcuts_enabled
+            mouse_toggle_enabled = bool(self.autorun_mouse_buttons)
             
         if is_active:
             self.status_var.set("ACTIVE")
@@ -621,7 +643,12 @@ class AutoRunnerApp:
         else:
             self.status_var.set("IDLE")
             self.status_disp.config(fg="#95a5a6")
-            self.timer_var.set(f"Standby (Tap {current_key_name} {self.presses_required}x to trigger)")
+            if keyboard_enabled:
+                self.timer_var.set(f"Standby (Tap {current_key_name} {self.presses_required}x to trigger)")
+            elif mouse_toggle_enabled:
+                self.timer_var.set("Standby (Mouse toggle only)")
+            else:
+                self.timer_var.set("Select a mouse toggle to enable autorun")
             self.timer_disp.config(fg="#7f8c8d")
             
         if mouse_active:
@@ -683,6 +710,9 @@ class AutoRunnerApp:
                 if now >= self.stop_timer_end_time:
                     self.stop_autorun(reason="Auto-stop timeout")
                 else:
+                    if self.hold_shift_enabled and not self.matches_key(self.autorun_key, keyboard.Key.shift):
+                        self.keyboard_controller.press(keyboard.Key.shift)
+                        self.shift_held = True
                     self.keyboard_controller.press(self.autorun_key)
             if self.mouse_hold_active:
                 if now >= self.mouse_hold_end_time:
@@ -706,9 +736,27 @@ class AutoRunnerApp:
                 self.keyboard_controller.release(self.autorun_key)
             except Exception:
                 logging.exception("Failed to release autorun key")
+            self._release_shift()
             
             # Trigger custom floating overlay toast
             self.show_overlay_toast(f"AutoRun ({key_name}): STOPPED", "#e74c3c")
+
+    def _release_shift(self):
+        """Release only the extra modifier owned by AutoRunner."""
+        if self.shift_held:
+            try:
+                self.keyboard_controller.release(keyboard.Key.shift)
+            except Exception:
+                logging.exception("Failed to release Shift")
+            else:
+                self.shift_held = False
+
+    def on_hold_shift_changed(self):
+        with self.lock:
+            self.hold_shift_enabled = self.hold_shift_var.get()
+            if not self.hold_shift_enabled:
+                self._release_shift()
+            self.hold_worker_event.set()
 
     def on_mouse_enabled_changed(self):
         with self.lock:
@@ -837,6 +885,11 @@ class AutoRunnerApp:
                         key_name = self.get_key_display_name(new_key)
                         logging.info(f"Autorun key set to: {key_name} ({repr(new_key)})")
                         self.post_ui(self.update_key_ui)
+                return
+
+            # Mouse-only mode ignores keyboard toggles/cancels; Escape above
+            # still releases all holds, and key recording remains available.
+            if not self.keyboard_shortcuts_enabled:
                 return
 
             # 2. Check if we need to STOP active autorun

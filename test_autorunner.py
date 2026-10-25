@@ -19,6 +19,9 @@ class AutoRunnerTests(unittest.TestCase):
         app.input_events = queue.SimpleQueue()
         app.hold_worker_event = threading.Event()
         app.autorun_active = False
+        app.hold_shift_enabled = False
+        app.keyboard_shortcuts_enabled = True
+        app.shift_held = False
         app.autorun_key = 'w'
         app.autorun_timeout = 300
         app.presses_required = 3
@@ -84,6 +87,121 @@ class AutoRunnerTests(unittest.TestCase):
         self.app.on_release('w')
         self.app._hold_tick()
         self.app.keyboard_controller.press.assert_called_with('w')
+
+    def test_mouse_only_ignores_keyboard_but_mouse_toggles_and_escape_still_work(self):
+        self.app.keyboard_shortcuts_enabled = False
+        for _ in range(3):
+            self.tap()
+        self.assertFalse(self.app.autorun_active)
+        self.app.hold_shift_enabled = True
+        self.click(mouse.Button.x1)
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_any_call('w')
+        self.app.keyboard_controller.press.assert_any_call(keyboard.Key.shift)
+        for key in ('w', 'a', 's', 'd', keyboard.Key.up, keyboard.Key.space):
+            self.tap(key)
+            self.assertTrue(self.app.autorun_active)
+        self.click(mouse.Button.x2)
+        self.assertFalse(self.app.autorun_active)
+        self.click(mouse.Button.x1)
+        self.app._hold_tick()
+        self.tap(keyboard.Key.esc)
+        self.assertFalse(self.app.autorun_active)
+        self.assertFalse(self.app.shift_held)
+
+    def test_keyboard_checkbox_clears_partial_activation_and_can_be_reenabled(self):
+        self.tap()
+        self.tap()
+        self.app.keyboard_shortcuts_var = Mock()
+        self.app.scale_presses = Mock()
+        self.app.keyboard_shortcuts_var.get.return_value = False
+        self.app.on_keyboard_shortcuts_changed()
+        self.assertEqual(self.app.key_press_timestamps, [])
+        self.app.scale_presses.config.assert_called_with(state='disabled')
+        self.tap()
+        self.assertFalse(self.app.autorun_active)
+        self.app.keyboard_shortcuts_var.get.return_value = True
+        self.app.on_keyboard_shortcuts_changed()
+        self.tap()
+        self.assertFalse(self.app.autorun_active)
+        self.tap()
+        self.tap()
+        self.assertTrue(self.app.autorun_active)
+
+    def test_mouse_only_still_allows_picking_the_held_key(self):
+        self.app.keyboard_shortcuts_enabled = False
+        self.app.is_recording_key = True
+        self.tap(keyboard.Key.up)
+        self.assertEqual(self.app.autorun_key, keyboard.Key.up)
+        self.click(mouse.Button.x1)
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_called_with(keyboard.Key.up)
+
+    def test_shift_option_holds_modifier_before_movement_and_releases_both(self):
+        self.app.hold_shift_enabled = True
+        self.click(mouse.Button.x1)
+        self.app._hold_tick()
+        self.assertEqual(self.app.keyboard_controller.press.call_args_list, [
+            ((keyboard.Key.shift,),), (('w',),),
+        ])
+        self.click(mouse.Button.x1)
+        self.assertEqual(self.app.keyboard_controller.release.call_args_list, [
+            (('w',),), ((keyboard.Key.shift,),),
+        ])
+        self.assertFalse(self.app.shift_held)
+
+    def test_shift_is_released_by_every_autorun_stop_path(self):
+        for stop in ('escape', 'cancel_key', 'timeout', 'key_change', 'release_all', 'shutdown'):
+            with self.subTest(stop=stop):
+                self.app.running = True
+                self.app.hold_shift_enabled = True
+                self.app.start_autorun()
+                self.app._hold_tick()
+                self.app.keyboard_controller.release.reset_mock()
+                if stop == 'escape':
+                    self.tap(keyboard.Key.esc)
+                elif stop == 'cancel_key':
+                    self.tap('s')
+                elif stop == 'timeout':
+                    self.app.stop_timer_end_time = 0
+                    self.app._hold_tick()
+                elif stop == 'key_change':
+                    self.app.set_autorun_key('e')
+                elif stop == 'release_all':
+                    self.app.stop_all()
+                else:
+                    self.app.quit_application()
+                self.app.keyboard_controller.release.assert_any_call(keyboard.Key.shift)
+                self.assertFalse(self.app.shift_held)
+                self.assertFalse(self.app.autorun_active)
+
+    def test_shift_checkbox_changes_active_hold_without_stopping_movement(self):
+        self.app.hold_shift_var = Mock()
+        self.app.start_autorun()
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_called_once_with('w')
+        self.app.hold_shift_var.get.return_value = True
+        self.app.on_hold_shift_changed()
+        self.app._hold_tick()
+        self.assertTrue(self.app.shift_held)
+        self.app.hold_shift_var.get.return_value = False
+        self.app.on_hold_shift_changed()
+        self.app.keyboard_controller.release.assert_called_once_with(keyboard.Key.shift)
+        self.assertTrue(self.app.autorun_active)
+        self.assertFalse(self.app.shift_held)
+
+    def test_shift_as_primary_key_is_not_duplicated_or_released_by_checkbox(self):
+        self.app.autorun_key = keyboard.Key.shift
+        self.app.hold_shift_enabled = True
+        self.app.start_autorun()
+        self.app._hold_tick()
+        self.app.keyboard_controller.press.assert_called_once_with(keyboard.Key.shift)
+        self.app.hold_shift_var = Mock()
+        self.app.hold_shift_var.get.return_value = False
+        self.app.on_hold_shift_changed()
+        self.app.keyboard_controller.release.assert_not_called()
+        self.app.stop_all()
+        self.app.keyboard_controller.release.assert_called_once_with(keyboard.Key.shift)
 
     def test_slow_key_taps_do_not_activate(self):
         with patch('autorunner.time.monotonic', side_effect=[0, 1, 2]):

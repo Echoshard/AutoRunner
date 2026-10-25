@@ -7,6 +7,8 @@ A Windows accessibility helper that holds a movement key or the left mouse butto
 1. Open `autorunner.exe` and minimize the settings panel to the tray.
 2. **Autorun:** tap `W` three times quickly, then let go. Tap `W` again, or press `A`, `S`, `D`, an arrow key, or Space to stop. You can choose a different autorun key and 2–5 activation taps in settings.
    **Mouse shortcut:** a single click of **mouse button 4 or 5** (the side/back and forward buttons) also toggles autorun on/off. Both work by default; choose Mouse 4 only, Mouse 5 only, or Disabled in **Single-click autorun toggle**. This holds your configured movement key and shows the same green ACTIVE / red STOPPED toasts. The side-button clicks still reach the game/application.
+   **Mouse only:** uncheck **Keyboard shortcuts (uncheck for mouse only)** to disable keyboard activation and cancellation. Mouse 4/5 still toggles the configured held key, and Escape still releases all holds.
+   **Sprint:** check **Hold Shift with autorun (sprint)** to hold Shift alongside your selected key. You can change this while autorun is active; unchecking releases the extra Shift immediately. Stopping autorun also releases Shift.
 3. **Mouse hold:** click the left mouse button three times within one second, then let go. AutoRunner holds the button after the third release. Click once more to release it. This is a continuous hold, not repeated clicking.
 4. **Release both:** press **Escape**, click **Release All Holds**, or choose **Release All Holds** from the tray menu. Quitting also releases both.
 
@@ -43,7 +45,7 @@ Close the running copy of AutoRunner, then run `build_exe.bat`. It uses `.venv`,
 .venv\Scripts\python.exe -m unittest -v test_autorunner
 ```
 
-The tests mock input controllers and do not send keys or clicks to your desktop. They cover repeated activation/cancellation, fast restarts, held-key repeats, changing keys, mouse activation after the final release, independent holds, Escape, timeouts, disabling mouse hold, injected-event filtering, shutdown, and avoiding Tk calls from background callbacks.
+The tests mock input controllers and do not send keys or clicks to your desktop. They cover optional Shift holding and release paths, repeated activation/cancellation, fast restarts, held-key repeats, changing keys, mouse activation after the final release, independent holds, Escape, timeouts, disabling mouse hold, injected-event filtering, shutdown, and avoiding Tk calls from background callbacks.
 
 For a game check, activate and stop each hold several times, test them together, and press Escape to release both. Game compatibility must be checked in the game itself.
 
