@@ -20,9 +20,10 @@ autorunner.ico
 # === Compiled Standalone Binaries ===
 # It is best practice to keep heavy, compiled binaries out of source control.
 # Users can easily build their own copy using the provided build_exe.bat!
-autorunner.exe
+*.exe
 
 # === Application Runtime Log Files ===
 # Keeps your local runtime trace logs private and out of the repository.
 *.log
 autorunner.log
+autorunner.settings.json

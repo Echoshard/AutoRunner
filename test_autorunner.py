@@ -4,9 +4,16 @@ import queue
 import threading
 import time
 import unittest
+import json
+import tempfile
+import subprocess
+import sys
+import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from autorunner import AutoRunnerApp, keyboard, mouse
+from single_instance import SingleInstance
 
 
 class AutoRunnerTests(unittest.TestCase):
@@ -21,6 +28,8 @@ class AutoRunnerTests(unittest.TestCase):
         app.autorun_active = False
         app.hold_shift_enabled = False
         app.keyboard_shortcuts_enabled = True
+        app.activation_mode = 'Both'
+        app.selected_mouse_toggle = 'Mouse 4 or 5'
         app.shift_held = False
         app.autorun_key = 'w'
         app.autorun_timeout = 300
@@ -109,24 +118,53 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertFalse(self.app.autorun_active)
         self.assertFalse(self.app.shift_held)
 
-    def test_keyboard_checkbox_clears_partial_activation_and_can_be_reenabled(self):
+    def test_mode_change_clears_partial_activation_and_can_be_reenabled(self):
         self.tap()
         self.tap()
-        self.app.keyboard_shortcuts_var = Mock()
-        self.app.scale_presses = Mock()
-        self.app.keyboard_shortcuts_var.get.return_value = False
-        self.app.on_keyboard_shortcuts_changed()
+        self.app.activation_mode_var = Mock()
+        self.app.activation_mode_var.get.return_value = 'MouseClick'
+        self.app.on_activation_mode_changed()
         self.assertEqual(self.app.key_press_timestamps, [])
-        self.app.scale_presses.config.assert_called_with(state='disabled')
         self.tap()
         self.assertFalse(self.app.autorun_active)
-        self.app.keyboard_shortcuts_var.get.return_value = True
-        self.app.on_keyboard_shortcuts_changed()
+        self.app.activation_mode_var.get.return_value = 'Triple W'
+        self.app.on_activation_mode_changed()
         self.tap()
         self.assertFalse(self.app.autorun_active)
         self.tap()
         self.tap()
         self.assertTrue(self.app.autorun_active)
+
+    def test_all_four_activation_modes_route_keyboard_and_selected_mouse(self):
+        self.app.activation_mode_var = Mock()
+        self.app.selected_mouse_toggle = 'Mouse 5 only'
+        for mode, keyboard_enabled, mouse_enabled in (
+            ('None', False, False), ('Triple W', True, False),
+            ('MouseClick', False, True), ('Both', True, True),
+        ):
+            with self.subTest(mode=mode):
+                self.app.stop_all()
+                self.app.activation_mode_var.get.return_value = mode
+                self.app.on_activation_mode_changed()
+                self.tap()
+                self.tap()
+                self.assertFalse(self.app.autorun_active)
+                self.tap()
+                self.assertEqual(self.app.autorun_active, keyboard_enabled)
+                self.app.stop_all()
+                self.click(mouse.Button.x1)
+                self.assertFalse(self.app.autorun_active)
+                self.click(mouse.Button.x2)
+                self.assertEqual(self.app.autorun_active, mouse_enabled)
+
+    def test_none_releases_active_autorun_and_shift(self):
+        self.app.hold_shift_enabled = True
+        self.app.start_autorun()
+        self.app._hold_tick()
+        self.app.activation_mode_var = Mock(get=Mock(return_value='None'))
+        self.app.on_activation_mode_changed()
+        self.assertFalse(self.app.autorun_active)
+        self.assertFalse(self.app.shift_held)
 
     def test_mouse_only_still_allows_picking_the_held_key(self):
         self.app.keyboard_shortcuts_enabled = False
@@ -381,6 +419,94 @@ class AutoRunnerTests(unittest.TestCase):
             (('AutoRun (W): ACTIVE', '#2ecc71'),),
             (('AutoRun (W): STOPPED', '#e74c3c'),),
         ])
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_second_process_is_blocked_and_restart_succeeds_after_close(self):
+        name = 'Local\\AutoRunner.Test.' + uuid.uuid4().hex
+        guard = SingleInstance(name)
+        script = ('from single_instance import SingleInstance; import sys; '
+                  'guard = SingleInstance(sys.argv[1]); '
+                  'print(guard.acquire()); guard.close()')
+        def child():
+            return subprocess.check_output([sys.executable, '-c', script, name],
+                                           text=True, cwd=Path(__file__).parent, timeout=10).strip()
+        try:
+            self.assertTrue(guard.acquire())
+            self.assertTrue(guard.acquire())
+            self.assertEqual(child(), 'False')
+        finally:
+            guard.close()
+        self.assertEqual(child(), 'True')
+        guard.close()
+
+    def test_process_exit_removes_guard_without_stale_lock(self):
+        name = 'Local\\AutoRunner.Test.' + uuid.uuid4().hex
+        result = subprocess.check_output([
+            sys.executable, '-c',
+            'from single_instance import SingleInstance; import sys; '
+            'guard = SingleInstance(sys.argv[1]); print(guard.acquire())', name,
+        ], text=True, cwd=Path(__file__).parent, timeout=10).strip()
+        self.assertEqual(result, 'True')
+        guard = SingleInstance(name)
+        try:
+            self.assertTrue(guard.acquire())
+        finally:
+            guard.close()
+
+
+class SettingsTests(unittest.TestCase):
+    def test_key_types_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'settings.json'
+            for key in ('w', 'e', keyboard.Key.up, keyboard.Key.shift_r, keyboard.KeyCode.from_vk(65)):
+                with self.subTest(key=key):
+                    path.write_text(json.dumps({'autorun_key': AutoRunnerApp.encode_key(key)}))
+                    self.assertEqual(AutoRunnerApp.load_settings(path)['autorun_key'], key)
+
+    def test_invalid_values_are_ignored_without_losing_valid_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'settings.json'
+            path.write_text(json.dumps({
+                'hold_shift': True, 'keyboard_shortcuts': 'false',
+                'activation_taps': True, 'timeout_seconds': -1,
+                'mouse_toggle': ['bad'], 'autorun_key': {'type': 'special', 'value': 'bad'},
+                'autorun_active': True,
+            }))
+            self.assertEqual(AutoRunnerApp.load_settings(path), {'hold_shift': True})
+
+    def test_missing_corrupt_and_non_object_files_use_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'settings.json'
+            self.assertEqual(AutoRunnerApp.load_settings(path), {})
+            for content in ('{unfinished', '[]', 'null'):
+                path.write_text(content)
+                with self.assertLogs(level='ERROR') if content == '{unfinished' else patch('autorunner.logging.exception'):
+                    self.assertEqual(AutoRunnerApp.load_settings(path), {})
+
+    def test_save_is_atomic_and_preserves_existing_file_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = AutoRunnerApp.__new__(AutoRunnerApp)
+            app.lock = threading.RLock()
+            app.settings_path = Path(directory) / 'settings.json'
+            app.autorun_key = keyboard.Key.up
+            for name, value in {
+                'timeout_var': 120, 'hold_shift_var': True,
+                'activation_mode_var': 'MouseClick', 'mouse_enabled_var': False,
+                'mouse_toggle_var': 'Mouse 5 only', 'show_overlay_var': False,
+            }.items():
+                setattr(app, name, Mock(get=Mock(return_value=value)))
+            app.save_settings()
+            saved = app.settings_path.read_text()
+            self.assertEqual(AutoRunnerApp.load_settings(app.settings_path), {
+                'autorun_key': keyboard.Key.up, 'timeout_seconds': 120,
+                'hold_shift': True, 'activation_mode': 'MouseClick', 'mouse_hold_enabled': False,
+                'mouse_toggle': 'Mouse 5 only', 'show_overlay': False,
+            })
+            with patch('autorunner.os.replace', side_effect=OSError('locked')), self.assertLogs(level='ERROR'):
+                app.save_settings()
+            self.assertEqual(app.settings_path.read_text(), saved)
+            self.assertEqual(list(Path(directory).iterdir()), [app.settings_path])
 
 
 if __name__ == '__main__':

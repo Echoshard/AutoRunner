@@ -27,8 +27,12 @@ import argparse
 import logging
 import threading
 import queue
+import json
+import tempfile
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
+from single_instance import SingleInstance, restore_existing_window
 
 # Define paths and log settings
 LOG_FILE = "autorunner.log"
@@ -68,8 +72,15 @@ MOUSE_TOGGLE_PRESETS = {
     "Disabled": (),
 }
 
+ACTIVATION_MODES = ('None', 'Triple W', 'MouseClick', 'Both')
+
 class AutoRunnerApp:
-    def __init__(self, default_timeout=300.0, default_presses=3, default_key='w'):
+    def __init__(self, default_timeout=300.0, default_key='w', settings_path=None):
+        self.settings_path = Path(settings_path) if settings_path is not None else (
+            Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+            / 'autorunner.settings.json'
+        )
+        settings = self.load_settings(self.settings_path)
         self.lock = threading.RLock()
         self.running = True
         self.ui_tasks = queue.SimpleQueue()
@@ -79,14 +90,17 @@ class AutoRunnerApp:
         self.mouse_hold_end_time = 0.0
         self.mouse_click_timestamps = []
         self.left_button_down = False
-        self.mouse_hold_enabled = True
-        self.autorun_mouse_buttons = MOUSE_TOGGLE_PRESETS["Mouse 4 or 5"]
+        self.mouse_hold_enabled = settings.get('mouse_hold_enabled', True)
+        self.activation_mode = settings.get('activation_mode', 'MouseClick')
+        self.selected_mouse_toggle = settings.get('mouse_toggle', 'Mouse 4 or 5')
+        self.autorun_mouse_buttons = (MOUSE_TOGGLE_PRESETS[self.selected_mouse_toggle]
+                                     if self.activation_mode in ('MouseClick', 'Both') else ())
         self.side_buttons_down = set()
         
         # State variables
         self.autorun_active = False
-        self.hold_shift_enabled = False
-        self.keyboard_shortcuts_enabled = True
+        self.hold_shift_enabled = settings.get('hold_shift', False)
+        self.keyboard_shortcuts_enabled = self.activation_mode in ('Triple W', 'Both')
         self.shift_held = False
         self.key_press_timestamps = []
         self.physically_down_keys = set()
@@ -96,9 +110,9 @@ class AutoRunnerApp:
         self.hold_worker_event = threading.Event()
         
         # Adjustable Configurations (synced with GUI)
-        self.autorun_timeout = default_timeout
-        self.presses_required = default_presses
-        self.autorun_key = default_key
+        self.autorun_timeout = settings.get('timeout_seconds', default_timeout)
+        self.presses_required = 3
+        self.autorun_key = settings.get('autorun_key', default_key)
         self.is_recording_key = False
         
         # IO Controllers
@@ -131,20 +145,24 @@ class AutoRunnerApp:
         # GUI variables
         self.status_var = tk.StringVar(value="IDLE")
         self.timer_var = tk.StringVar(value="Not running")
-        self.presses_var = tk.IntVar(value=self.presses_required)
         self.timeout_var = tk.IntVar(value=int(self.autorun_timeout))
-        self.show_overlay_var = tk.BooleanVar(value=True)
-        self.hold_shift_var = tk.BooleanVar(value=False)
-        self.keyboard_shortcuts_var = tk.BooleanVar(value=True)
+        self.show_overlay_var = tk.BooleanVar(value=settings.get('show_overlay', True))
+        self.hold_shift_var = tk.BooleanVar(value=self.hold_shift_enabled)
+        self.activation_mode_var = tk.StringVar(value=self.activation_mode)
         self.current_key_display_var = tk.StringVar(value=self.get_key_display_name())
-        self.preset_var = tk.StringVar(value="Select preset...")
-        self.mouse_enabled_var = tk.BooleanVar(value=True)
-        self.mouse_toggle_var = tk.StringVar(value="Mouse 4 or 5")
+        self.preset_var = tk.StringVar(value=next((name for name, key in KEY_PRESETS.items() if key == self.autorun_key), 'Select preset...'))
+        self.mouse_enabled_var = tk.BooleanVar(value=self.mouse_hold_enabled)
+        self.mouse_toggle_var = tk.StringVar(value=settings.get('mouse_toggle', 'Mouse 4 or 5'))
         self.mouse_status_var = tk.StringVar(value="Left mouse: ready (triple-click to hold)")
         
         # Build layout & create pre-allocated toast
         self.build_gui()
         self.init_overlay_toast()
+        for variable in (self.timeout_var, self.show_overlay_var,
+                         self.hold_shift_var, self.activation_mode_var,
+                         self.mouse_enabled_var, self.mouse_toggle_var):
+            variable.trace_add('write', self.save_settings)
+        self.save_settings()
         
         # Control window startup visibility
         if not SHOW_GUI_ON_STARTUP:
@@ -164,6 +182,77 @@ class AutoRunnerApp:
     def post_ui(self, callback):
         """Never call Tk from a hook/worker thread, especially while holding lock."""
         self.ui_tasks.put(callback)
+
+    @staticmethod
+    def encode_key(key):
+        if isinstance(key, keyboard.Key):
+            return {'type': 'special', 'value': key.name}
+        if isinstance(key, str):
+            return {'type': 'char', 'value': key}
+        if getattr(key, 'char', None) is not None:
+            return {'type': 'char', 'value': key.char}
+        return {'type': 'vk', 'value': key.vk}
+
+    @staticmethod
+    def load_settings(path):
+        """Validate each saved preference; never restore active input holds."""
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            logging.exception('Could not load settings; using defaults')
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        settings = {}
+        if isinstance(data.get('activation_mode'), str) and data['activation_mode'] in ACTIVATION_MODES:
+            settings['activation_mode'] = data['activation_mode']
+        for name in ('hold_shift', 'mouse_hold_enabled', 'show_overlay'):
+            if type(data.get(name)) is bool:
+                settings[name] = data[name]
+        timeout = data.get('timeout_seconds')
+        if type(timeout) in (int, float) and 10 <= timeout <= 600:
+            settings['timeout_seconds'] = timeout
+        if isinstance(data.get('mouse_toggle'), str) and data['mouse_toggle'] in MOUSE_TOGGLE_PRESETS:
+            settings['mouse_toggle'] = data['mouse_toggle']
+        key = data.get('autorun_key')
+        if isinstance(key, dict):
+            value = key.get('value')
+            if key.get('type') == 'char' and isinstance(value, str) and len(value) == 1:
+                settings['autorun_key'] = value
+            elif key.get('type') == 'special' and isinstance(value, str) and value in keyboard.Key.__members__:
+                settings['autorun_key'] = keyboard.Key[value]
+            elif key.get('type') == 'vk' and type(value) is int and 0 < value <= 255:
+                settings['autorun_key'] = keyboard.KeyCode.from_vk(value)
+        return settings
+
+    def save_settings(self, *args):
+        """Tk variable traces save UI choices immediately, on the main thread."""
+        with self.lock:
+            key = self.encode_key(self.autorun_key)
+        data = {
+            'autorun_key': key,
+            'timeout_seconds': self.timeout_var.get(),
+            'hold_shift': self.hold_shift_var.get(),
+            'activation_mode': self.activation_mode_var.get(),
+            'mouse_hold_enabled': self.mouse_enabled_var.get(),
+            'mouse_toggle': self.mouse_toggle_var.get(),
+            'show_overlay': self.show_overlay_var.get(),
+        }
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                             dir=self.settings_path.parent, delete=False) as stream:
+                temporary_path = Path(stream.name)
+                json.dump(data, stream, indent=2, ensure_ascii=True)
+                stream.write('\n')
+            os.replace(temporary_path, self.settings_path)
+        except OSError:
+            logging.exception('Could not save settings to %s', self.settings_path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
 
     def get_canonical_key(self, key):
         """Converts any pynput Key or string into a standardized, comparable object."""
@@ -402,43 +491,28 @@ class AutoRunnerApp:
         )
         self.chk_hold_shift.pack(anchor="w", pady=(2, 4))
 
-        self.chk_keyboard_shortcuts = tk.Checkbutton(
-            controls_frame, text="Keyboard shortcuts (uncheck for mouse only)",
-            variable=self.keyboard_shortcuts_var, command=self.on_keyboard_shortcuts_changed,
-            font=("Segoe UI", 9), bg="#121212", fg="#ffffff",
-            selectcolor="#1e1e1e", activebackground="#121212",
-            activeforeground="#ffffff", highlightthickness=0, bd=0,
+        activation_frame = tk.Frame(controls_frame, bg="#121212")
+        activation_frame.pack(fill="x", pady=(2, 6))
+        tk.Label(activation_frame, text="Autorun shortcut:", font=("Segoe UI", 9),
+                 bg="#121212", fg="#ffffff").pack(side="left")
+        self.activation_combo = ttk.Combobox(
+            activation_frame, textvariable=self.activation_mode_var,
+            values=ACTIVATION_MODES, state="readonly", width=17,
         )
-        self.chk_keyboard_shortcuts.pack(anchor="w", pady=(0, 4))
+        self.activation_combo.pack(side="right")
+        self.activation_combo.bind('<<ComboboxSelected>>', self.on_activation_mode_changed)
 
         sliders = tk.Frame(controls_frame, bg="#121212")
         sliders.pack(fill="x")
         sliders.columnconfigure(0, weight=1, uniform="settings")
         sliders.columnconfigure(1, weight=1, uniform="settings")
-        presses_frame = tk.Frame(sliders, bg="#121212")
-        presses_frame.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         timeout_frame = tk.Frame(sliders, bg="#121212")
-        timeout_frame.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-
-        # Slide 1: Presses Count (2-5)
-        self.lbl_presses_title = tk.Label(
-            presses_frame, text="Activation taps (2 - 5):", 
-            font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121212"
-        )
-        self.lbl_presses_title.pack(anchor="w", pady=(4, 2))
-        
-        self.scale_presses = tk.Scale(
-            presses_frame, from_=2, to=5, orient="horizontal", 
-            variable=self.presses_var, bg="#1e1e1e", fg="#ffffff", 
-            highlightthickness=0, troughcolor="#2c3e50", activebackground="#3498db",
-            command=self.on_presses_changed
-        )
-        self.scale_presses.pack(fill="x")
+        timeout_frame.grid(row=0, column=0, columnspan=2, sticky="ew")
 
         toggle_frame = tk.Frame(controls_frame, bg="#121212")
         toggle_frame.pack(fill="x", pady=(8, 2))
         tk.Label(
-            toggle_frame, text="Single-click autorun toggle:", font=("Segoe UI", 9),
+            toggle_frame, text="Mouse button:", font=("Segoe UI", 9),
             fg="#ffffff", bg="#121212",
         ).pack(side="left")
         toggle_combo = ttk.Combobox(
@@ -538,7 +612,8 @@ class AutoRunnerApp:
         self.current_key_display_var.set(key_name)
         self.key_badge.config(text=key_name, fg="#3498db", bg="#2c3e50")
         self.btn_pick_key.config(text="Pick Any Key", bg="#2c3e50", fg="#ffffff")
-        self.lbl_presses_title.config(text="Activation taps (2 - 5):")
+        self.preset_var.set(next((name for name, key in KEY_PRESETS.items() if key == self.autorun_key), 'Select preset...'))
+        self.save_settings()
 
     def on_preset_selected(self, event=None):
         """Callback when user picks a preset from the combobox."""
@@ -547,18 +622,15 @@ class AutoRunnerApp:
             key_val = KEY_PRESETS[selected_name]
             self.set_autorun_key(key_val)
 
-    def on_presses_changed(self, val):
-        """Callback when trigger presses slider is dragged."""
+    def on_activation_mode_changed(self, event=None):
         with self.lock:
-            self.presses_required = int(val)
+            self.activation_mode = self.activation_mode_var.get()
+            self.keyboard_shortcuts_enabled = self.activation_mode in ('Triple W', 'Both')
+            self.autorun_mouse_buttons = (MOUSE_TOGGLE_PRESETS[self.selected_mouse_toggle]
+                                         if self.activation_mode in ('MouseClick', 'Both') else ())
             self.key_press_timestamps.clear()
-            logging.info(f"Configuration changed: Presses to activate set to {self.presses_required}")
-
-    def on_keyboard_shortcuts_changed(self):
-        with self.lock:
-            self.keyboard_shortcuts_enabled = self.keyboard_shortcuts_var.get()
-            self.key_press_timestamps.clear()
-        self.scale_presses.config(state="normal" if self.keyboard_shortcuts_enabled else "disabled")
+            if self.activation_mode == 'None':
+                self.stop_autorun(reason='Autorun shortcuts disabled')
 
     def on_timeout_changed(self, val):
         """Callback when timeout slider is dragged."""
@@ -648,7 +720,8 @@ class AutoRunnerApp:
             elif mouse_toggle_enabled:
                 self.timer_var.set("Standby (Mouse toggle only)")
             else:
-                self.timer_var.set("Select a mouse toggle to enable autorun")
+                self.timer_var.set("Autorun shortcuts disabled" if self.activation_mode == 'None'
+                                   else "Select a mouse button to enable autorun")
             self.timer_disp.config(fg="#7f8c8d")
             
         if mouse_active:
@@ -767,7 +840,9 @@ class AutoRunnerApp:
 
     def on_mouse_toggle_changed(self, event=None):
         with self.lock:
-            self.autorun_mouse_buttons = MOUSE_TOGGLE_PRESETS[self.mouse_toggle_var.get()]
+            self.selected_mouse_toggle = self.mouse_toggle_var.get()
+            self.autorun_mouse_buttons = (MOUSE_TOGGLE_PRESETS[self.selected_mouse_toggle]
+                                         if self.activation_mode in ('MouseClick', 'Both') else ())
 
     def on_click(self, x, y, button, pressed):
         if button in (mouse.Button.x1, mouse.Button.x2):
@@ -995,12 +1070,6 @@ if __name__ == "__main__":
         help="Timeout in seconds to automatically stop autorunning (default: 300)"
     )
     parser.add_argument(
-        "--presses", 
-        type=int, 
-        default=3, 
-        help="Required physical key presses to activate (default: 3)"
-    )
-    parser.add_argument(
         "--key",
         type=str,
         default="w",
@@ -1008,6 +1077,18 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    logging.info(f"Initializing AutoRunner GUI with default timeout of {args.timeout}s, trigger count of {args.presses}, and key '{args.key}'.")
-    app = AutoRunnerApp(default_timeout=args.timeout, default_presses=args.presses, default_key=args.key)
-    app.run()
+    instance = SingleInstance()
+    if not instance.acquire():
+        logging.info('AutoRunner is already running; restoring its settings panel.')
+        restore_existing_window()
+        sys.exit(0)
+    app = None
+    try:
+        logging.info(f"Initializing AutoRunner GUI with default timeout of {args.timeout}s and key '{args.key}'.")
+        app = AutoRunnerApp(default_timeout=args.timeout, default_key=args.key)
+        app.run()
+    finally:
+        if app is not None and app.running:
+            app.quit_application()
+            app.hold_thread.join(1)
+        instance.close()
